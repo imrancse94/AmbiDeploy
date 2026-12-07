@@ -606,6 +606,7 @@ async fn app_detail(
             path_prefix: d.path_prefix,
             app_id: a.id.clone(),
             app_name: a.name.clone(),
+            ssl_enabled: d.ssl_enabled,
             redirect_https: d.redirect_https,
             websocket_enabled: d.websocket_enabled,
         })
@@ -782,6 +783,7 @@ struct DomainForm {
     csrf: String,
     domain: String,
     path_prefix: Option<String>,
+    ssl_enabled: Option<String>,
     redirect_https: Option<String>,
 }
 
@@ -800,6 +802,7 @@ async fn domain_add(
             DomainInput {
                 domain: f.domain,
                 path_prefix: f.path_prefix.unwrap_or_else(|| "/".into()),
+                ssl_enabled: f.ssl_enabled.as_deref() == Some("1"),
                 redirect_https: f.redirect_https.as_deref() == Some("1"),
                 websocket_enabled: true,
             },
@@ -1004,6 +1007,7 @@ async fn domains(State(st): State<AppState>, UiUser(u): UiUser, headers: HeaderM
             domain: d.domain,
             path_prefix: d.path_prefix,
             app_id: d.app_id,
+            ssl_enabled: d.ssl_enabled,
             redirect_https: d.redirect_https,
             websocket_enabled: d.websocket_enabled,
         })
@@ -1047,6 +1051,232 @@ async fn audit(State(st): State<AppState>, UiUser(u): UiUser, headers: HeaderMap
     page(pages::audit(&c, rows), &headers)
 }
 
+#[derive(Deserialize)]
+struct DomainTlsForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    ssl_enabled: Option<String>,
+    redirect_https: Option<String>,
+}
+
+async fn domain_tls(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    Path(id): Path<String>,
+    Form(f): Form<DomainTlsForm>,
+) -> Response {
+    let app = st.db.get_domain(&id).await.ok().flatten().map(|d| d.app_id);
+    let res = async {
+        u.check_csrf(&f.csrf)?;
+        let d = service::update_domain_tls(
+            &st,
+            &u,
+            &id,
+            service::DomainTlsInput {
+                ssl_enabled: f.ssl_enabled.map(|v| v == "1"),
+                redirect_https: f.redirect_https.map(|v| v == "1"),
+            },
+        )
+        .await?;
+        Ok(format!(
+            "{}: HTTPS {}, redirect {}.",
+            d.domain,
+            if d.ssl_enabled { "on" } else { "off" },
+            if d.redirect_https { "on" } else { "off" }
+        ))
+    }
+    .await;
+    done(
+        &app.map(|a| format!("/apps/{a}"))
+            .unwrap_or_else(|| "/domains".into()),
+        res,
+    )
+}
+
+async fn certificates(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    headers: HeaderMap,
+) -> Response {
+    let certs = crate::tls::list_certificates(&st).await.unwrap_or_default();
+    let names = crate::tls::status(&st).await.unwrap_or_default();
+    let settings = crate::tls::get_settings(&st).await.ok();
+    let custom: std::collections::HashSet<String> = certs
+        .iter()
+        .filter(|c| c.source == "custom")
+        .map(|c| c.id.clone())
+        .collect();
+    let vm = pages::CertificatesVm {
+        names: names
+            .into_iter()
+            .map(|n| {
+                let status = match (&n.order, &n.certificate_id) {
+                    (_, Some(id)) if custom.contains(id) => "custom".to_string(),
+                    (Some(o), _) => o.status.clone(),
+                    (None, Some(_)) => "valid".to_string(),
+                    (None, None) => "pending".to_string(),
+                };
+                pages::TlsNameRow {
+                    certificate: n.certificate_id,
+                    not_after: n.not_after,
+                    challenge: n
+                        .order
+                        .as_ref()
+                        .map(|o| o.challenge.clone())
+                        .unwrap_or_default(),
+                    last_error: n
+                        .order
+                        .as_ref()
+                        .filter(|o| o.status == "failed")
+                        .and_then(|o| o.last_error.clone())
+                        .unwrap_or_default(),
+                    next_attempt_at: n.order.as_ref().map(|o| o.next_attempt_at).unwrap_or(0),
+                    name: n.name,
+                    status,
+                }
+            })
+            .collect(),
+        certs: certs
+            .into_iter()
+            .map(|c| pages::CertRow {
+                names: c.names.join(", "),
+                id: c.id,
+                source: c.source,
+                issuer: c.issuer,
+                not_after: c.not_after,
+                days_left: c.days_left,
+                state: c.state.to_string(),
+            })
+            .collect(),
+        acme_enabled: settings.as_ref().is_some_and(|s| s.enabled),
+        directory: settings
+            .as_ref()
+            .map(|s| s.directory.clone())
+            .unwrap_or_default(),
+        email: settings
+            .as_ref()
+            .and_then(|s| s.email.clone())
+            .unwrap_or_default(),
+        challenge: settings
+            .as_ref()
+            .map(|s| s.challenge.clone())
+            .unwrap_or_default(),
+        cloudflare: settings.as_ref().is_some_and(|s| s.cloudflare_configured),
+        can_admin: u.is_admin(),
+    };
+    page(
+        pages::certificates(&ctx(&u, "certificates", &headers), vm),
+        &headers,
+    )
+}
+
+#[derive(Deserialize)]
+struct CertUploadForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    certificate_pem: String,
+    private_key_pem: String,
+}
+
+async fn certificate_upload(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    Form(f): Form<CertUploadForm>,
+) -> Response {
+    let res = async {
+        u.check_csrf(&f.csrf)?;
+        let v = crate::tls::upload(
+            &st,
+            &u,
+            crate::tls::UploadInput {
+                certificate_pem: f.certificate_pem,
+                private_key_pem: f.private_key_pem,
+            },
+        )
+        .await?;
+        Ok(format!("Certificate for {} uploaded.", v.names.join(", ")))
+    }
+    .await;
+    done("/certificates", res)
+}
+
+async fn certificate_delete(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    Path(id): Path<String>,
+    Form(f): Form<CsrfOnly>,
+) -> Response {
+    let res = async {
+        u.check_csrf(&f.csrf)?;
+        crate::tls::delete(&st, &u, &id).await?;
+        Ok("Certificate deleted.".to_string())
+    }
+    .await;
+    done("/certificates", res)
+}
+
+#[derive(Deserialize)]
+struct RenewForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    domain: Option<String>,
+}
+
+async fn certificate_renew(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    Form(f): Form<RenewForm>,
+) -> Response {
+    let res = async {
+        u.check_csrf(&f.csrf)?;
+        let names = crate::tls::renew(&st, &u, f.domain.filter(|d| !d.is_empty())).await?;
+        Ok(format!(
+            "Renewal requested for {} name(s). Refresh to see progress.",
+            names.len()
+        ))
+    }
+    .await;
+    done("/certificates", res)
+}
+
+#[derive(Deserialize)]
+struct AcmeSettingsForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    email: Option<String>,
+    challenge: Option<String>,
+    cloudflare_api_token: Option<String>,
+    remove_cloudflare: Option<String>,
+}
+
+async fn acme_settings(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    Form(f): Form<AcmeSettingsForm>,
+) -> Response {
+    let res = async {
+        u.check_csrf(&f.csrf)?;
+        let token = if f.remove_cloudflare.as_deref() == Some("1") {
+            Some(String::new())
+        } else {
+            f.cloudflare_api_token.filter(|t| !t.trim().is_empty())
+        };
+        crate::tls::put_settings(
+            &st,
+            &u,
+            crate::tls::AcmeSettingsInput {
+                email: f.email,
+                challenge: f.challenge,
+                cloudflare_api_token: token,
+            },
+        )
+        .await?;
+        Ok("Settings saved.".to_string())
+    }
+    .await;
+    done("/certificates", res)
+}
+
 async fn css() -> Response {
     (
         [
@@ -1077,6 +1307,11 @@ pub fn router() -> Router<AppState> {
         .route("/apps/{id}/domains", post(domain_add))
         .route("/domains", get(domains))
         .route("/domains/{id}/delete", post(domain_delete))
+        .route("/domains/{id}/tls", post(domain_tls))
+        .route("/certificates", get(certificates).post(certificate_upload))
+        .route("/certificates/{id}/delete", post(certificate_delete))
+        .route("/certificates/renew", post(certificate_renew))
+        .route("/certificates/settings", post(acme_settings))
         .route("/deployments", get(deployments))
         .route("/deployments/{id}", get(deployment_detail))
         .route("/deployments/{id}/cancel", post(deployment_cancel))

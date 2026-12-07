@@ -62,15 +62,18 @@ pub fn proxy(cfg: Config) -> Result<(), String> {
         socket: cfg.proxy.routes_socket.clone(),
         token: token.clone(),
         cache_file: cfg.proxy_state_dir().join("routes.json"),
+        tls_cache_file: cfg.proxy_state_dir().join("tls.json"),
     };
-    // Serve the last known good routes immediately, before the first sync.
+    // Serve the last known good routes and certificates immediately,
+    // before the first sync.
     ambideploy_proxy::sync::load_cache(&state, &sync.cache_file);
+    ambideploy_proxy::sync::load_tls_cache(&state, &sync.tls_cache_file);
     let server = build_server(
         state,
         Some(sync),
         Some((cfg.proxy.admin_socket.clone(), token)),
     );
-    tracing::info!(http = %cfg.proxy.http_listen, "pingora proxy starting");
+    tracing::info!(http = %cfg.proxy.http_listen, https = %cfg.proxy.https_listen, "pingora proxy starting");
     server.run_forever()
 }
 

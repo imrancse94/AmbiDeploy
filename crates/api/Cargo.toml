@@ -12,6 +12,8 @@ ambideploy-core = { workspace = true, features = ["ipc"] }
 ambideploy-database.workspace = true
 ambideploy-security.workspace = true
 ambideploy-dashboard.workspace = true
+ambideploy-acme.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -25,3 +27,4 @@ base64.workspace = true
 [dev-dependencies]
 tower = { workspace = true }
 http-body-util.workspace = true
+rcgen.workspace = true

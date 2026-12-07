@@ -25,6 +25,53 @@ pub struct Config {
     pub worker: WorkerConfig,
     #[serde(default)]
     pub proxy: ProxyConfig,
+    #[serde(default)]
+    pub acme: AcmeConfig,
+}
+
+/// Automatic certificates. The account e-mail and Cloudflare token are
+/// managed in the dashboard (stored encrypted in the database), not here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AcmeConfig {
+    /// Issue and renew certificates for domains with HTTPS enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// `production`, `staging` (Let's Encrypt) or another CA's https:// directory URL.
+    #[serde(default = "default_acme_directory")]
+    pub directory: String,
+    /// Extra root CA (PEM) trusted for the ACME server only, for private
+    /// test CAs such as Pebble. Leave unset for Let's Encrypt.
+    #[serde(default)]
+    pub root_ca: Option<PathBuf>,
+    /// How often certificates are checked for issuance and renewal.
+    #[serde(default = "default_acme_interval")]
+    pub check_interval_secs: u64,
+    /// Wait after creating DNS-01 records before validation.
+    #[serde(default = "default_dns_propagation")]
+    pub dns_propagation_secs: u64,
+}
+
+fn default_acme_directory() -> String {
+    "production".into()
+}
+fn default_acme_interval() -> u64 {
+    3600
+}
+fn default_dns_propagation() -> u64 {
+    20
+}
+
+impl Default for AcmeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            directory: default_acme_directory(),
+            root_ca: None,
+            check_interval_secs: default_acme_interval(),
+            dns_propagation_secs: default_dns_propagation(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -212,6 +259,7 @@ impl Default for Config {
             core: CoreConfig::default(),
             worker: WorkerConfig::default(),
             proxy: ProxyConfig::default(),
+            acme: AcmeConfig::default(),
         }
     }
 }
@@ -251,6 +299,23 @@ impl Config {
         }
         if let Some(v) = get("AMBIDEPLOY_PUBLIC_URL") {
             self.core.public_url = Some(v);
+        }
+        if let Some(v) = get("AMBIDEPLOY_ACME_DIRECTORY") {
+            self.acme.directory = v;
+        }
+        if let Some(v) = get("AMBIDEPLOY_ACME_ROOT_CA") {
+            self.acme.root_ca = Some(PathBuf::from(v)).filter(|p| !p.as_os_str().is_empty());
+        }
+        if let Some(v) = get("AMBIDEPLOY_ACME_ENABLED") {
+            self.acme.enabled = match v.as_str() {
+                "1" | "true" | "yes" => true,
+                "0" | "false" | "no" => false,
+                _ => {
+                    return Err(format!(
+                        "AMBIDEPLOY_ACME_ENABLED: expected true or false, got '{v}'"
+                    ));
+                }
+            };
         }
         Ok(())
     }
@@ -324,6 +389,18 @@ mod tests {
         let bad =
             |k: &str| (k == "AMBIDEPLOY_WORKER_INGRESS_CONTAINERS").then(|| "x;rm".to_string());
         assert!(c.apply_env(bad).is_err());
+
+        let acme = |k: &str| match k {
+            "AMBIDEPLOY_ACME_DIRECTORY" => Some("staging".to_string()),
+            "AMBIDEPLOY_ACME_ENABLED" => Some("false".to_string()),
+            _ => None,
+        };
+        let mut c = Config::default();
+        assert!(c.acme.enabled && c.acme.directory == "production");
+        c.apply_env(acme).unwrap();
+        assert!(!c.acme.enabled && c.acme.directory == "staging");
+        let bad = |k: &str| (k == "AMBIDEPLOY_ACME_ENABLED").then(|| "maybe".to_string());
+        assert!(Config::default().apply_env(bad).is_err());
     }
 
     #[test]

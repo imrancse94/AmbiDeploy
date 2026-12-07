@@ -65,6 +65,10 @@ pub struct DomainInput {
     pub domain: String,
     #[serde(default = "root")]
     pub path_prefix: String,
+    /// Serve HTTPS with an automatic (ACME) or uploaded certificate.
+    #[serde(default = "yes")]
+    pub ssl_enabled: bool,
+    /// Redirect HTTP to HTTPS once a certificate is being served.
     #[serde(default)]
     pub redirect_https: bool,
     #[serde(default = "yes")]
@@ -75,7 +79,7 @@ fn root() -> String {
     "/".into()
 }
 
-async fn audit(state: &AppState, u: &AuthUser, action: &str, target: &str) {
+pub(crate) async fn audit(state: &AppState, u: &AuthUser, action: &str, target: &str) {
     let _ = state
         .db
         .audit(
@@ -323,11 +327,9 @@ pub async fn add_domain(
         .get_application(app_id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    if input.redirect_https {
-        // The HTTPS listener and certificate manager are not available yet;
-        // redirecting would send visitors to a port nobody serves.
+    if input.redirect_https && !input.ssl_enabled {
         return Err(ApiError::BadRequest(
-            "redirect_https requires HTTPS, which is not available in this version".into(),
+            "redirect_https requires ssl_enabled".into(),
         ));
     }
     let pattern = HostPattern::parse(&input.domain)?;
@@ -338,7 +340,7 @@ pub async fn add_domain(
             app_id: app_id.to_string(),
             domain: pattern.as_string(),
             path_prefix: path,
-            ssl_enabled: false,
+            ssl_enabled: input.ssl_enabled,
             redirect_https: input.redirect_https,
             websocket_enabled: input.websocket_enabled,
         })
@@ -356,7 +358,42 @@ pub async fn add_domain(
         return Err(e);
     }
     audit(state, u, "domain.add", &d.domain).await;
+    if d.ssl_enabled {
+        state.tls.wake.notify_one();
+    }
     Ok(d)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DomainTlsInput {
+    #[serde(default)]
+    pub ssl_enabled: Option<bool>,
+    #[serde(default)]
+    pub redirect_https: Option<bool>,
+}
+
+/// Turn HTTPS and the HTTP-to-HTTPS redirect on or off for a domain.
+pub async fn update_domain_tls(
+    state: &AppState,
+    u: &AuthUser,
+    id: &str,
+    input: DomainTlsInput,
+) -> ApiResult<Domain> {
+    u.require_write()?;
+    let d = state.db.get_domain(id).await?.ok_or(ApiError::NotFound)?;
+    let ssl = input.ssl_enabled.unwrap_or(d.ssl_enabled);
+    // Turning HTTPS off also turns the redirect off.
+    let redirect = input.redirect_https.unwrap_or(d.redirect_https && ssl);
+    if redirect && !ssl {
+        return Err(ApiError::BadRequest(
+            "redirect_https requires ssl_enabled".into(),
+        ));
+    }
+    state.db.set_domain_tls(id, ssl, redirect).await?;
+    state.publish_routes().await?;
+    state.tls.wake.notify_one();
+    audit(state, u, "domain.tls", &d.domain).await;
+    state.db.get_domain(id).await?.ok_or(ApiError::NotFound)
 }
 
 pub async fn delete_domain(state: &AppState, u: &AuthUser, id: &str) -> ApiResult<()> {

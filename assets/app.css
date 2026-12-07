@@ -81,3 +81,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent-2); 
   .sidebar { position: static; height: auto; }
   .content { padding: 18px; }
 }
+textarea.pem { width: 100%; min-height: 120px; font-family: var(--mono); font-size: 12px; }
+.check { display: flex; align-items: center; gap: 6px; font-size: 13px; padding-bottom: 8px; }
+.check input { width: auto; }
+.error-text { color: var(--err); font-size: 12.5px; }

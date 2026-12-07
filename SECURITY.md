@@ -113,6 +113,32 @@ AmbiDeploy defends against:
 - Route updates are validated before activation, and the last known good
   table keeps serving if an update is invalid.
 
+**TLS and certificates**
+- rustls only, no OpenSSL. TLS 1.2 and 1.3 with rustls defaults; HTTP/2 via
+  ALPN.
+- SNI selects the certificate. An unknown or missing SNI name fails the
+  handshake: there is no default certificate, so one site's certificate is
+  never shown for another name.
+- Private keys, ACME account credentials and the Cloudflare API token are
+  AES-256-GCM encrypted in the database. Each is bound by its additional
+  authenticated data (`certificate:<id>` and so on).
+- Plaintext keys go only to the proxy, over the 0660 Unix socket with its
+  bearer token. The proxy keeps a last-known-good copy in `proxy/tls.json`,
+  created with mode 0600 in the proxy-owned directory. Keys never appear in
+  API responses, `Debug` output or logs.
+- Uploads are admin-only and bounded (256 KiB, at most 10 certificates in a
+  chain). The key must match the leaf, and the certificate must not be
+  expired. Expired certificates are never served.
+- The ACME and Cloudflare clients verify TLS against the system trust store.
+  A custom root (`acme.root_ca`) is trusted only for the ACME server and is
+  meant for private test CAs. Verification is never disabled.
+- HTTP-01 tokens are only served when they are well-formed base64url and
+  currently pending. Other `/.well-known/acme-challenge/` paths go to the
+  application.
+- The Cloudflare API base URL must be HTTPS (plain HTTP only on loopback, for
+  tests). Zone and record IDs from responses are validated before use in URL
+  paths.
+
 **Supply chain**
 - `Cargo.lock` is committed and the toolchain is pinned.
 - CI runs `cargo audit` and `cargo deny check`: advisories, licenses, banned
@@ -124,10 +150,17 @@ AmbiDeploy defends against:
 
 ## Known limitations
 
-- **No HTTPS yet.** The proxy serves HTTP only. ACME, certificates and
-  HTTP-to-HTTPS redirects are not implemented, and the API refuses
-  `redirect_https` until they are. Don't send credentials to applications over
-  plain HTTP on untrusted networks.
+- **Automatic issuance has not been run against a real CA yet** (Pebble or
+  Let's Encrypt staging). Uploaded certificates, SNI and serving are tested.
+  Check `ambideploy ssl status` after enabling HTTPS on a domain.
+- **No post-quantum key exchange.** rustls uses the ring provider, matching
+  Pingora 0.9; ring has no hybrid ML-KEM groups.
+- **SNI and Host are not cross-checked.** Over HTTPS the route comes from
+  the Host header, so a client can present one site's SNI and request
+  another site's Host. This is standard reverse-proxy behaviour. It gives no
+  access beyond requesting the other site directly, because all routes are
+  public.
+- **HSTS is not sent by the proxy.** Applications can set it themselves.
 - **No two-factor authentication** yet.
 - **Project-level permissions** are not enforced yet; roles apply globally.
 - **Not implemented yet:**

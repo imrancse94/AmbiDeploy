@@ -143,6 +143,23 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ProxyCmd,
     },
+    /// HTTPS certificates (needs AMBIDEPLOY_TOKEN)
+    Ssl {
+        #[command(subcommand)]
+        cmd: SslCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SslCmd {
+    /// List stored certificates
+    List,
+    /// HTTPS status of every domain with HTTPS enabled
+    Status,
+    /// Request renewal now (all names, or one domain)
+    Renew { domain: Option<String> },
+    /// Show the certificate that covers a domain
+    Inspect { domain: String },
 }
 
 #[derive(Subcommand)]
@@ -516,6 +533,7 @@ fn main() -> ExitCode {
         Cmd::Doctor { config } => Config::load(config.as_deref()).and_then(|c| doctor(&c)),
         Cmd::App { cmd } => client::app(cmd),
         Cmd::Proxy { cmd } => client::proxy(cmd),
+        Cmd::Ssl { cmd } => client::ssl(cmd),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

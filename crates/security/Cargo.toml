@@ -17,3 +17,8 @@ hex.workspace = true
 base64.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
+rustls.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

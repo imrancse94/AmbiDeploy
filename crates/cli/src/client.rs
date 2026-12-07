@@ -11,7 +11,7 @@ use serde_json::Value;
 use ambideploy_core::config::Config;
 use ambideploy_core::routing::{RouteSnapshot, RoutingTable, UpstreamPolicy};
 
-use crate::{AppCmd, ProxyCmd};
+use crate::{AppCmd, ProxyCmd, SslCmd};
 
 struct Api {
     addr: std::net::SocketAddr,
@@ -32,6 +32,10 @@ impl Api {
     }
 
     fn call(&self, method: &str, path: &str) -> Result<Value, String> {
+        self.call_with(method, path, Value::Object(Default::default()))
+    }
+
+    fn call_with(&self, method: &str, path: &str, body: Value) -> Result<Value, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -54,7 +58,7 @@ impl Api {
                 .header("host", self.addr.to_string())
                 .header("authorization", format!("Bearer {}", self.token))
                 .header("content-type", "application/json")
-                .body(Full::new(Bytes::from_static(b"{}")))
+                .body(Full::new(Bytes::from(body.to_string())))
                 .map_err(|e| e.to_string())?;
             let resp = tx.send_request(req).await.map_err(|e| e.to_string())?;
             let status = resp.status();
@@ -168,6 +172,102 @@ pub fn proxy(cmd: ProxyCmd) -> Result<(), String> {
                 snap.version,
                 snap.routes.len()
             );
+        }
+    }
+    Ok(())
+}
+
+fn date(ts: i64) -> String {
+    ambideploy_dashboard::fmt_time(ts)
+}
+
+pub fn ssl(cmd: SslCmd) -> Result<(), String> {
+    let api = Api::from_env()?;
+    match cmd {
+        SslCmd::List => {
+            let v = api.call("GET", "/certificates")?;
+            let rows = v.as_array().cloned().unwrap_or_default();
+            if rows.is_empty() {
+                println!("no certificates");
+            }
+            for c in rows {
+                println!(
+                    "{:<36} {:<7} {:<12} expires {} ({} days)  {}",
+                    c["id"].as_str().unwrap_or(""),
+                    c["source"].as_str().unwrap_or(""),
+                    c["state"].as_str().unwrap_or(""),
+                    date(c["not_after"].as_i64().unwrap_or(0)),
+                    c["days_left"],
+                    c["names"]
+                        .as_array()
+                        .map(|n| n
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(","))
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        SslCmd::Status => {
+            let v = api.call("GET", "/certificates/status")?;
+            let rows = v.as_array().cloned().unwrap_or_default();
+            if rows.is_empty() {
+                println!("no domain has HTTPS enabled");
+            }
+            for n in rows {
+                let served = match n["not_after"].as_i64() {
+                    Some(t) => format!("served, expires {}", date(t)),
+                    None => "no certificate".into(),
+                };
+                let order = &n["order"];
+                let acme = match order["status"].as_str() {
+                    Some("failed") => format!(
+                        "acme failed: {} (next attempt {})",
+                        order["last_error"].as_str().unwrap_or(""),
+                        date(order["next_attempt_at"].as_i64().unwrap_or(0))
+                    ),
+                    Some(s) => {
+                        format!("acme {s} via {}", order["challenge"].as_str().unwrap_or(""))
+                    }
+                    None => String::new(),
+                };
+                println!("{:<40} {served}  {acme}", n["name"].as_str().unwrap_or(""));
+            }
+        }
+        SslCmd::Renew { domain } => {
+            let body = match &domain {
+                Some(d) => serde_json::json!({ "domain": d }),
+                None => serde_json::json!({}),
+            };
+            let v = api.call_with("POST", "/certificates/renew", body)?;
+            println!("renewal queued for: {}", v["queued"]);
+        }
+        SslCmd::Inspect { domain } => {
+            let want = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            let v = api.call("GET", "/certificates")?;
+            let mut found = false;
+            for c in v.as_array().cloned().unwrap_or_default() {
+                let names: Vec<String> = c["names"]
+                    .as_array()
+                    .map(|n| {
+                        n.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if names
+                    .iter()
+                    .any(|n| ambideploy_security::certs::name_covers(n, &want))
+                {
+                    found = true;
+                    println!("{}", serde_json::to_string_pretty(&c).unwrap_or_default());
+                }
+            }
+            if !found {
+                return Err(format!("no stored certificate covers {want}"));
+            }
         }
     }
     Ok(())

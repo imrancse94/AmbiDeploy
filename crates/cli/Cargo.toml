@@ -18,6 +18,7 @@ ambideploy-security.workspace = true
 ambideploy-proxy.workspace = true
 ambideploy-worker.workspace = true
 ambideploy-api.workspace = true
+ambideploy-dashboard.workspace = true
 clap.workspace = true
 tokio.workspace = true
 tracing.workspace = true

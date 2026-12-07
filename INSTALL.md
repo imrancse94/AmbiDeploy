@@ -122,6 +122,47 @@ sudo ambideploy restart       # application containers keep running
 Configuration: `/opt/ambideploy/config/ambideploy.toml`. Unknown keys are
 rejected. Restart the services after editing.
 
+### HTTPS certificates
+
+Turn on **HTTPS** for a domain (it is on by default), and the proxy serves it
+on port 443 once a certificate exists:
+
+- **Automatic (HTTP-01).** The domain's DNS must point at this server and
+  port 80 must be reachable from the Internet. The certificate manager
+  checks hourly, and right away when a domain changes.
+- **Wildcards and DNS-01.** In **SSL Certificates → ACME settings**, add a
+  Cloudflare API token with `Zone:Read` and `DNS:Edit` on the zone. Wildcard
+  names (`*.example.com`) always use DNS-01. Choose DNS-01 to use it for
+  every name, for example when port 80 is closed.
+- **Your own certificate.** Upload the PEM chain and key on the same page or
+  with `POST /api/v1/certificates`. While it covers a name and is not due for
+  renewal, no ACME certificate is requested for that name.
+- **Redirect.** Enable **Redirect to HTTPS** per domain. The redirect starts
+  only once a certificate is being served.
+
+```bash
+ambideploy ssl status          # per-domain state, last error, next attempt
+ambideploy ssl list            # stored certificates and expiry
+ambideploy ssl renew [domain]  # renew now
+ambideploy ssl inspect <domain>
+```
+
+To use Let's Encrypt staging (for example while testing a server), add this
+to `ambideploy.toml` and restart:
+
+```toml
+[acme]
+directory = "staging"
+```
+
+For Docker Compose, set `AMBIDEPLOY_ACME_DIRECTORY=staging` on the core
+service instead. Failed attempts back off from 5 minutes up to 24 hours, and
+at least 3 hours after a CA rate limit, so a misconfigured domain does not
+use up the Let's Encrypt limits.
+
+Automatic certificates have not yet been verified against a real CA (see
+[PROGRESS.md](PROGRESS.md)). Uploaded certificates are fully tested.
+
 ### Upgrading
 
 Download the new release as above and run `sudo ./ambideploy install` again.
@@ -193,4 +234,6 @@ docker compose -f compose.yml -f compose.dev.yml up -d --build
 | `ambideploy doctor` reports socket groups | Run `sudo ambideploy install` again, then `sudo ambideploy restart` |
 | Domain returns 404 | Domain not attached to an application, or the deployment did not succeed (`ambideploy proxy routes`) |
 | Domain returns 503 | Every upstream failed its health check (`ambideploy proxy status`) |
+| HTTPS handshake fails for a domain | No certificate yet: `ambideploy ssl status` shows the ACME state and last error. Check DNS and that port 80 is reachable |
+| `ssl status` shows "the proxy did not confirm the challenge" | The proxy is not running or cannot reach core's socket (`ambideploy doctor`) |
 | Deployment fails at `HEALTH_CHECK` | Wrong internal port or health-check path. See `ambideploy app logs <deployment-id>` |

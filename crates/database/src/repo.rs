@@ -5,8 +5,8 @@ use ambideploy_core::model::DeploymentStatus;
 use ambideploy_core::routing::{LbPolicy, RouteConfig, RouteSnapshot, UpstreamConfig};
 
 use crate::{
-    Application, AuditLog, Db, DbError, Deployment, DeploymentContainer, DeploymentJob,
-    DeploymentLog, Domain, EnvVarRow, Project, Result, Session, User, new_id, now,
+    AcmeOrder, Application, AuditLog, CertificateRow, Db, DbError, Deployment, DeploymentContainer,
+    DeploymentJob, DeploymentLog, Domain, EnvVarRow, Project, Result, Session, User, new_id, now,
 };
 
 // ---------------------------------------------------------------- settings
@@ -19,6 +19,14 @@ impl Db {
                 .fetch_optional(&self.pool)
                 .await?,
         )
+    }
+
+    pub async fn delete_setting(&self, key: &str) -> Result<()> {
+        sqlx::query("DELETE FROM settings WHERE key = ?")
+            .bind(key)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
@@ -963,6 +971,273 @@ impl Db {
     }
 }
 
+// ---------------------------------------------------------------- certificates
+
+/// A certificate to store; `key_enc` is already encrypted by the caller,
+/// which needs `id` for the encryption's associated data.
+#[derive(Debug, Clone)]
+pub struct NewCertificate {
+    pub id: String,
+    pub names: Vec<String>,
+    pub source: &'static str,
+    pub issuer: String,
+    pub cert_pem: String,
+    pub key_enc: String,
+    pub not_before: i64,
+    pub not_after: i64,
+}
+
+impl Db {
+    async fn insert_certificate_tx(
+        tx: &mut sqlx::SqliteConnection,
+        c: &NewCertificate,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO certificates (id, names, source, issuer, cert_pem, key_enc, not_before, not_after, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&c.id)
+        .bind(serde_json::to_string(&c.names)?)
+        .bind(c.source)
+        .bind(&c.issuer)
+        .bind(&c.cert_pem)
+        .bind(&c.key_enc)
+        .bind(c.not_before)
+        .bind(c.not_after)
+        .bind(now())
+        .execute(tx)
+        .await
+        .map_err(|e| DbError::from_write(e, "certificate"))?;
+        Ok(())
+    }
+
+    pub async fn insert_certificate(&self, c: &NewCertificate) -> Result<CertificateRow> {
+        {
+            let mut conn = self.pool.acquire().await?;
+            Self::insert_certificate_tx(&mut conn, c).await?;
+        }
+        self.get_certificate(&c.id).await?.ok_or(DbError::NotFound)
+    }
+
+    pub async fn list_certificates(&self) -> Result<Vec<CertificateRow>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM certificates ORDER BY not_after, id")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn get_certificate(&self, id: &str) -> Result<Option<CertificateRow>> {
+        Ok(sqlx::query_as("SELECT * FROM certificates WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn delete_certificate(&self, id: &str) -> Result<()> {
+        let n = sqlx::query("DELETE FROM certificates WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if n == 0 {
+            Err(DbError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Distinct hostnames (exact or `*.` wildcard) of enabled domains with
+    /// HTTPS turned on: the names that need a certificate.
+    pub async fn tls_names(&self) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT domain FROM domains WHERE ssl_enabled = 1 AND enabled = 1 ORDER BY domain",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn set_domain_tls(
+        &self,
+        id: &str,
+        ssl_enabled: bool,
+        redirect_https: bool,
+    ) -> Result<()> {
+        let n = sqlx::query("UPDATE domains SET ssl_enabled = ?, redirect_https = ? WHERE id = ?")
+            .bind(ssl_enabled)
+            .bind(redirect_https)
+            .bind(id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if n == 0 {
+            Err(DbError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    // ---- ACME accounts
+
+    pub async fn get_acme_account(&self, directory: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT credentials_enc FROM acme_accounts WHERE directory = ?")
+                .bind(directory)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn put_acme_account(
+        &self,
+        directory: &str,
+        credentials_enc: &str,
+        email: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO acme_accounts (directory, credentials_enc, email, created_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(directory) DO UPDATE SET credentials_enc = excluded.credentials_enc, email = excluded.email",
+        )
+        .bind(directory)
+        .bind(credentials_enc)
+        .bind(email)
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_acme_accounts(&self) -> Result<()> {
+        sqlx::query("DELETE FROM acme_accounts")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // ---- ACME order state
+
+    pub async fn list_acme_orders(&self) -> Result<Vec<AcmeOrder>> {
+        Ok(sqlx::query_as("SELECT * FROM acme_orders ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn get_acme_order(&self, name: &str) -> Result<Option<AcmeOrder>> {
+        Ok(sqlx::query_as("SELECT * FROM acme_orders WHERE name = ?")
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn mark_acme_issuing(&self, name: &str, challenge: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO acme_orders (name, status, challenge, updated_at) VALUES (?, 'issuing', ?, ?)
+             ON CONFLICT(name) DO UPDATE SET status = 'issuing', challenge = excluded.challenge, updated_at = excluded.updated_at",
+        )
+        .bind(name)
+        .bind(challenge)
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Record a failed attempt; `retry_at` is when to try again.
+    pub async fn mark_acme_failed(&self, name: &str, error: &str, retry_at: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO acme_orders (name, status, failures, last_error, next_attempt_at, updated_at)
+             VALUES (?, 'failed', 1, ?, ?, ?)
+             ON CONFLICT(name) DO UPDATE SET status = 'failed', failures = failures + 1,
+                last_error = excluded.last_error, next_attempt_at = excluded.next_attempt_at,
+                updated_at = excluded.updated_at",
+        )
+        .bind(name)
+        .bind(error)
+        .bind(retry_at)
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Store a newly issued certificate for `name` and retire the ACME
+    /// certificate it replaces, atomically.
+    pub async fn store_acme_certificate(&self, name: &str, c: &NewCertificate) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT certificate_id FROM acme_orders WHERE name = ? AND certificate_id IS NOT NULL",
+        )
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?;
+        Self::insert_certificate_tx(&mut tx, c).await?;
+        sqlx::query(
+            "INSERT INTO acme_orders (name, status, certificate_id, failures, last_error, next_attempt_at, updated_at)
+             VALUES (?, 'valid', ?, 0, NULL, 0, ?)
+             ON CONFLICT(name) DO UPDATE SET status = 'valid', certificate_id = excluded.certificate_id,
+                failures = 0, last_error = NULL, next_attempt_at = 0, updated_at = excluded.updated_at",
+        )
+        .bind(name)
+        .bind(&c.id)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+        if let Some(old) = previous
+            && old != c.id
+        {
+            sqlx::query("DELETE FROM certificates WHERE id = ? AND source = 'acme'")
+                .bind(old)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Allow an immediate retry (manual renew).
+    pub async fn reset_acme_backoff(&self, name: Option<&str>) -> Result<()> {
+        match name {
+            Some(n) => {
+                sqlx::query("UPDATE acme_orders SET next_attempt_at = 0 WHERE name = ?")
+                    .bind(n)
+                    .execute(&self.pool)
+                    .await?
+            }
+            None => {
+                sqlx::query("UPDATE acme_orders SET next_attempt_at = 0")
+                    .execute(&self.pool)
+                    .await?
+            }
+        };
+        Ok(())
+    }
+
+    /// Forget order state (and retire the ACME certificates) for names that
+    /// no longer need HTTPS.
+    pub async fn prune_acme(&self, keep: &[String]) -> Result<u64> {
+        let mut removed = 0;
+        for o in self.list_acme_orders().await? {
+            if keep.contains(&o.name) {
+                continue;
+            }
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("DELETE FROM acme_orders WHERE name = ?")
+                .bind(&o.name)
+                .execute(&mut *tx)
+                .await?;
+            if let Some(id) = &o.certificate_id {
+                sqlx::query("DELETE FROM certificates WHERE id = ? AND source = 'acme'")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+}
+
 // ---------------------------------------------------------------- audit
 
 impl Db {
@@ -1192,5 +1467,71 @@ mod tests {
         let restored = Db::open(&dir.join("b.db")).await.unwrap();
         assert_eq!(restored.list_projects().await.unwrap().len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn cert(id: &str, name: &str, not_after: i64) -> NewCertificate {
+        NewCertificate {
+            id: id.into(),
+            names: vec![name.into()],
+            source: "acme",
+            issuer: "CN=test".into(),
+            cert_pem: "PEM".into(),
+            key_enc: "enc".into(),
+            not_before: 0,
+            not_after,
+        }
+    }
+
+    #[tokio::test]
+    async fn acme_renewal_replaces_previous_certificate_and_prunes() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.mark_acme_failed("a.example.com", "boom", 100)
+            .await
+            .unwrap();
+        db.mark_acme_failed("a.example.com", "boom again", 200)
+            .await
+            .unwrap();
+        let o = db.get_acme_order("a.example.com").await.unwrap().unwrap();
+        assert_eq!(
+            (o.status.as_str(), o.failures, o.next_attempt_at),
+            ("failed", 2, 200)
+        );
+
+        db.store_acme_certificate("a.example.com", &cert("c1", "a.example.com", 1000))
+            .await
+            .unwrap();
+        let o = db.get_acme_order("a.example.com").await.unwrap().unwrap();
+        assert_eq!(
+            (o.status.as_str(), o.failures, o.certificate_id.as_deref()),
+            ("valid", 0, Some("c1"))
+        );
+
+        // Renewal swaps the certificate atomically and retires the old one.
+        db.store_acme_certificate("a.example.com", &cert("c2", "a.example.com", 2000))
+            .await
+            .unwrap();
+        let ids: Vec<String> = db
+            .list_certificates()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, vec!["c2"]);
+
+        // A custom certificate is never pruned with ACME state.
+        let mut custom = cert("u1", "a.example.com", 3000);
+        custom.source = "custom";
+        db.insert_certificate(&custom).await.unwrap();
+        assert_eq!(db.prune_acme(&[]).await.unwrap(), 1);
+        assert!(db.get_acme_order("a.example.com").await.unwrap().is_none());
+        let ids: Vec<String> = db
+            .list_certificates()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, vec!["u1"]);
     }
 }

@@ -10,6 +10,7 @@ pub mod internal;
 pub mod monitor;
 pub mod service;
 pub mod state;
+pub mod tls;
 pub mod ui;
 pub mod worker_client;
 
@@ -104,6 +105,7 @@ pub async fn make_state(
             .as_deref()
             .is_some_and(|u| u.starts_with("https://")),
         max_drain_secs: 300,
+        tls: tls::TlsHub::default(),
         secrets: opts.secret_box,
         cfg,
     })))
@@ -119,6 +121,7 @@ pub async fn serve(opts: CoreOptions) -> anyhow_lite::Result<()> {
     let state = make_state(db, opts).await?;
 
     tokio::spawn(engine::run(state.clone()));
+    tokio::spawn(tls::run(state.clone()));
     {
         let st = state.clone();
         let sock = cfg.proxy.routes_socket.clone();

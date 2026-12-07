@@ -1,6 +1,8 @@
 //! Cryptographic primitives used across AmbiDeploy. Nothing here implements
 //! cryptography itself: it wraps audited RustCrypto crates with safe defaults.
 
+pub mod certs;
+
 use std::io::Write;
 use std::path::Path;
 

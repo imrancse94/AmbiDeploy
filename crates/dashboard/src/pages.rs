@@ -85,8 +85,44 @@ pub struct DomainRow {
     pub path_prefix: String,
     pub app_id: String,
     pub app_name: String,
+    pub ssl_enabled: bool,
     pub redirect_https: bool,
     pub websocket_enabled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CertRow {
+    pub id: String,
+    pub names: String,
+    pub source: String,
+    pub issuer: String,
+    pub not_after: i64,
+    pub days_left: i64,
+    pub state: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct TlsNameRow {
+    pub name: String,
+    pub certificate: Option<String>,
+    pub not_after: Option<i64>,
+    /// ACME order status (`valid`, `issuing`, `failed`) or `custom`/`none`.
+    pub status: String,
+    pub challenge: String,
+    pub last_error: String,
+    pub next_attempt_at: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CertificatesVm {
+    pub certs: Vec<CertRow>,
+    pub names: Vec<TlsNameRow>,
+    pub acme_enabled: bool,
+    pub directory: String,
+    pub email: String,
+    pub challenge: String,
+    pub cloudflare: bool,
+    pub can_admin: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -466,15 +502,30 @@ pub fn app_detail(ctx: &PageCtx, vm: AppDetailVm) -> String {
         .map(|d| {
             let del = format!("/domains/{}/delete", d.id);
             let c = c.clone();
-            let url = format!("http://{}{}", d.domain.trim_start_matches("*."), if d.path_prefix == "/" { "" } else { &d.path_prefix });
+            let url = format!("{}://{}{}", if d.ssl_enabled { "https" } else { "http" }, d.domain.trim_start_matches("*."), if d.path_prefix == "/" { "" } else { &d.path_prefix });
             view! {
                 <tr>
                     <td class="mono"><a href=url.clone() rel="noopener noreferrer" target="_blank">{d.domain}</a></td>
                     <td class="mono">{d.path_prefix}</td>
+                    <td>{if d.ssl_enabled { "on" } else { "off" }}</td>
                     <td>{if d.redirect_https { "yes" } else { "no" }}</td>
                     <td>{if d.websocket_enabled { "yes" } else { "no" }}</td>
-                    <td>{w.then(|| view! {
-                        <form class="inline" method="post" action=del><input type="hidden" name="_csrf" value=c/><button class="btn ghost small" type="submit">"Remove"</button></form>
+                    <td>{w.then(|| {
+                        let tls = format!("/domains/{}/tls", d.id);
+                        let (ssl_next, ssl_label) = if d.ssl_enabled { ("0", "Disable HTTPS") } else { ("1", "Enable HTTPS") };
+                        let (red_next, red_label) = if d.redirect_https { ("0", "Stop redirect") } else { ("1", "Redirect to HTTPS") };
+                        let c2 = c.clone();
+                        let c3 = c.clone();
+                        let tls2 = tls.clone();
+                        view! {
+                            <form class="inline" method="post" action=tls><input type="hidden" name="_csrf" value=c2/><input type="hidden" name="ssl_enabled" value=ssl_next/><button class="btn ghost small" type="submit">{ssl_label}</button></form>
+                            " "
+                            {d.ssl_enabled.then(|| view! {
+                                <form class="inline" method="post" action=tls2><input type="hidden" name="_csrf" value=c3/><input type="hidden" name="ssl_enabled" value="1"/><input type="hidden" name="redirect_https" value=red_next/><button class="btn ghost small" type="submit">{red_label}</button></form>
+                            })}
+                            " "
+                            <form class="inline" method="post" action=del><input type="hidden" name="_csrf" value=c/><button class="btn ghost small" type="submit">"Remove"</button></form>
+                        }
                     })}</td>
                 </tr>
             }
@@ -541,6 +592,8 @@ pub fn app_detail(ctx: &PageCtx, vm: AppDetailVm) -> String {
                 <input type="hidden" name="_csrf" value=c/>
                 <div class="field"><label>"Domain"</label><input name="domain" required placeholder="app.example.com"/></div>
                 <div class="field"><label>"Path prefix"</label><input name="path_prefix" value="/"/></div>
+                <label class="check"><input type="checkbox" name="ssl_enabled" value="1" checked/>"HTTPS (automatic certificate)"</label>
+                <label class="check"><input type="checkbox" name="redirect_https" value="1"/>"Redirect HTTP to HTTPS"</label>
                 <button class="btn" type="submit">"Add domain"</button>
             </form>
         }
@@ -578,7 +631,7 @@ pub fn app_detail(ctx: &PageCtx, vm: AppDetailVm) -> String {
                 {env_form}
             </div>
             <div class="card"><h2>"Domains"</h2>
-                <table><thead><tr><th>"Domain"</th><th>"Path"</th><th>"HTTPS redirect"</th><th>"WebSocket"</th><th></th></tr></thead><tbody>{domain_rows}</tbody></table>
+                <table><thead><tr><th>"Domain"</th><th>"Path"</th><th>"HTTPS"</th><th>"Redirect"</th><th>"WebSocket"</th><th></th></tr></thead><tbody>{domain_rows}</tbody></table>
                 {domain_form}
             </div>
         </div>
@@ -704,13 +757,100 @@ pub fn domains(ctx: &PageCtx, rows: Vec<DomainRow>) -> String {
         view! { <div class="card"><p class="empty">"No domains configured. Add one from an application page."</p></div> }.into_any()
     } else {
         view! { <div class="card"><table>
-            <thead><tr><th>"Domain"</th><th>"Path"</th><th>"Application"</th><th>"HTTPS redirect"</th></tr></thead>
+            <thead><tr><th>"Domain"</th><th>"Path"</th><th>"Application"</th><th>"HTTPS"</th><th>"Redirect"</th></tr></thead>
             <tbody>{rows.into_iter().map(|d| { let h = format!("/apps/{}", d.app_id); view! {
-                <tr><td class="mono">{d.domain}</td><td class="mono">{d.path_prefix}</td><td><a href=h>{d.app_name}</a></td><td>{if d.redirect_https { "yes" } else { "no" }}</td></tr>
+                <tr><td class="mono">{d.domain}</td><td class="mono">{d.path_prefix}</td><td><a href=h>{d.app_name}</a></td><td>{if d.ssl_enabled { "on" } else { "off" }}</td><td>{if d.redirect_https { "yes" } else { "no" }}</td></tr>
             }}).collect_view()}</tbody></table></div> }
         .into_any()
     };
     layout(ctx, "Domains", body)
+}
+
+pub fn certificates(ctx: &PageCtx, vm: CertificatesVm) -> String {
+    let admin = vm.can_admin;
+    let c = ctx.csrf.clone();
+    let names = if vm.names.is_empty() {
+        view! { <p class="empty">"No domain has HTTPS enabled. Enable it on a domain from its application page."</p> }.into_any()
+    } else {
+        view! { <table>
+            <thead><tr><th>"Name"</th><th>"Status"</th><th>"Expires"</th><th>"Challenge"</th><th>"Last error"</th><th></th></tr></thead>
+            <tbody>{vm.names.into_iter().map(|n| {
+                let c = c.clone();
+                let expires = n.not_after.map(fmt_time).unwrap_or_else(|| "—".into());
+                let retry = (n.status == "failed" && n.next_attempt_at > 0).then(|| format!("next attempt {}", fmt_time(n.next_attempt_at)));
+                let name = n.name.clone();
+                view! { <tr>
+                    <td class="mono">{n.name}</td>
+                    <td><span class=status_class(&n.status)>{n.status.clone()}</span></td>
+                    <td class="muted">{expires}</td>
+                    <td class="mono">{n.challenge}</td>
+                    <td><span class="error-text">{n.last_error}</span>" "<span class="muted">{retry}</span></td>
+                    <td>{admin.then(|| view! {
+                        <form class="inline" method="post" action="/certificates/renew"><input type="hidden" name="_csrf" value=c/><input type="hidden" name="domain" value=name/><button class="btn ghost small" type="submit">"Renew now"</button></form>
+                    })}</td>
+                </tr> }
+            }).collect_view()}</tbody></table> }.into_any()
+    };
+    let certs = if vm.certs.is_empty() {
+        view! { <p class="empty">"No certificates yet."</p> }.into_any()
+    } else {
+        view! { <table>
+            <thead><tr><th>"Names"</th><th>"Source"</th><th>"Issuer"</th><th>"Expires"</th><th>"State"</th><th></th></tr></thead>
+            <tbody>{vm.certs.into_iter().map(|k| {
+                let c = c.clone();
+                let del = format!("/certificates/{}/delete", k.id);
+                let left = format!("{} ({} days)", fmt_time(k.not_after), k.days_left);
+                view! { <tr>
+                    <td class="mono">{k.names}</td><td>{k.source}</td><td class="muted">{k.issuer}</td>
+                    <td class="muted">{left}</td><td><span class=status_class(&k.state)>{k.state.clone()}</span></td>
+                    <td>{admin.then(|| view! {
+                        <form class="inline" method="post" action=del><input type="hidden" name="_csrf" value=c/><button class="btn ghost small" type="submit">"Delete"</button></form>
+                    })}</td>
+                </tr> }
+            }).collect_view()}</tbody></table> }.into_any()
+    };
+    let acme_state = if vm.acme_enabled {
+        format!("enabled ({})", vm.directory)
+    } else {
+        "disabled in the configuration".to_string()
+    };
+    let admin_forms = admin.then(|| {
+        let (c1, c2, c3) = (c.clone(), c.clone(), c.clone());
+        let ch = vm.challenge.clone();
+        let cf = if vm.cloudflare { "configured" } else { "not configured" };
+        view! {
+            <div class="card"><h2>"ACME settings"</h2>
+                <form method="post" action="/certificates/settings" class="form-row">
+                    <input type="hidden" name="_csrf" value=c1/>
+                    <div class="field"><label>"Account e-mail (optional)"</label><input name="email" type="email" value=vm.email.clone() placeholder="ops@example.com"/></div>
+                    <div class="field"><label>"Challenge for non-wildcard names"</label><select name="challenge">
+                        <option value="http-01" selected=ch == "http-01">"HTTP-01 (port 80)"</option>
+                        <option value="dns-01" selected=ch == "dns-01">"DNS-01 (Cloudflare)"</option>
+                    </select></div>
+                    <div class="field"><label>{format!("Cloudflare API token ({cf})")}</label><input name="cloudflare_api_token" type="password" autocomplete="off" placeholder="Zone:Read + DNS:Edit; leave empty to keep"/></div>
+                    <label class="check"><input type="checkbox" name="remove_cloudflare" value="1"/>"Remove token"</label>
+                    <button class="btn" type="submit">"Save"</button>
+                </form>
+                <p class="muted">"Requesting certificates accepts the certificate authority's subscriber agreement. Wildcard names always use DNS-01."</p>
+            </div>
+            <div class="card"><h2>"Upload a certificate"</h2>
+                <form method="post" action="/certificates">
+                    <input type="hidden" name="_csrf" value=c2/>
+                    <div class="field"><label>"Certificate chain (PEM)"</label><textarea class="pem" name="certificate_pem" required></textarea></div>
+                    <div class="field"><label>"Private key (PEM)"</label><textarea class="pem" name="private_key_pem" required></textarea></div>
+                    <button class="btn" type="submit" style="margin-top:10px">"Upload"</button>
+                </form>
+            </div>
+            <form method="post" action="/certificates/renew"><input type="hidden" name="_csrf" value=c3/><button class="btn ghost" type="submit">"Renew all now"</button></form>
+        }
+    });
+    let body = view! {
+        <div class="card"><dl class="kv"><dt>"Automatic certificates"</dt><dd>{acme_state}</dd></dl></div>
+        <div class="card"><h2>"HTTPS names"</h2>{names}</div>
+        <div class="card"><h2>"Certificates"</h2>{certs}</div>
+        {admin_forms}
+    };
+    layout(ctx, "SSL Certificates", body)
 }
 
 pub fn audit(ctx: &PageCtx, rows: Vec<AuditRow>) -> String {

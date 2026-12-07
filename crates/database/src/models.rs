@@ -137,3 +137,39 @@ pub struct AuditLog {
     pub ip: Option<String>,
     pub detail: Option<String>,
 }
+
+/// A stored certificate. The private key stays encrypted and is never
+/// serialized.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct CertificateRow {
+    pub id: String,
+    /// JSON array of DNS names.
+    pub names: String,
+    pub source: String,
+    pub issuer: String,
+    pub cert_pem: String,
+    #[serde(skip)]
+    pub key_enc: String,
+    pub not_before: i64,
+    pub not_after: i64,
+    pub created_at: i64,
+}
+
+impl CertificateRow {
+    pub fn name_list(&self) -> Vec<String> {
+        serde_json::from_str(&self.names).unwrap_or_default()
+    }
+}
+
+/// ACME issuance state for one certificate name.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct AcmeOrder {
+    pub name: String,
+    pub status: String,
+    pub challenge: String,
+    pub certificate_id: Option<String>,
+    pub failures: i64,
+    pub last_error: Option<String>,
+    pub next_attempt_at: i64,
+    pub updated_at: i64,
+}

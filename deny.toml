@@ -22,6 +22,9 @@ allow = [
     "Zlib",
     "Unicode-3.0",
     "BSL-1.0",
+    # Mozilla's CA root data (webpki-root-certs), used by the ACME client's
+    # TLS verifier. A permissive data license.
+    "CDLA-Permissive-2.0",
 ]
 
 [bans]

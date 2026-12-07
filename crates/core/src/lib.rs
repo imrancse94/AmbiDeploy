@@ -6,6 +6,7 @@ pub mod domain;
 pub mod error;
 pub mod model;
 pub mod routing;
+pub mod tls;
 pub mod worker_api;
 
 pub use error::CoreError;

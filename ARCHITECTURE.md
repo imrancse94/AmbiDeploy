@@ -10,7 +10,7 @@ its own system user (native install) or in its own container (Compose install):
 
 ```text
                  Internet
-                    │ :80 (:443 reserved for HTTPS, not yet served)
+                    │ :80 HTTP, :443 HTTPS (rustls, SNI, HTTP/2)
                     ▼
         ┌──────────────────────────┐   no Docker socket, no master key,
         │ proxy  (Pingora)         │   no database. Holds only proxy.token
@@ -56,12 +56,13 @@ its own system user (native install) or in its own container (Compose install):
 | Crate | Purpose |
 |---|---|
 | `core` | Config, hostname/IDNA handling, routing table (ArcSwap), shared models, worker API types, IPC client |
-| `security` | Argon2id, AES-256-GCM `SecretBox`, tokens, HMAC, constant-time compare, redaction |
+| `security` | Argon2id, AES-256-GCM `SecretBox`, tokens, HMAC, constant-time compare, redaction, certificate bundle parsing |
+| `acme` | ACME protocol (instant-acme): accounts, orders, HTTP-01/DNS-01 orchestration, Cloudflare DNS client |
 | `database` | SQLx/SQLite pool (WAL, foreign keys, busy timeout), migrations, repository functions |
 | `worker` | Privileged Docker worker (Bollard) and its authenticated Unix-socket API |
-| `proxy` | Pingora `ProxyHttp` implementation, health checks, route sync, metrics, admin socket |
+| `proxy` | Pingora `ProxyHttp` implementation, SNI certificate store, health checks, route and TLS sync, metrics, admin socket |
 | `dashboard` | Leptos SSR views (server-rendered HTML, no WASM hydration yet) |
-| `api` | Axum control plane: REST API, dashboard handlers, auth, deployment engine |
+| `api` | Axum control plane: REST API, dashboard handlers, auth, deployment engine, certificate manager |
 | `cli` | The `ambideploy` binary: `serve`, `install`, `dev`, management commands |
 
 ## Routing
@@ -151,6 +152,59 @@ same time:
 - WebSocket connections to old containers are closed when those containers stop
   after the drain timeout.
 
+## HTTPS and certificates
+
+```text
+            Let's Encrypt (ACME)        Cloudflare API (DNS-01)
+                   ^                           ^
+                   | orders, HTTP-01/DNS-01    | TXT records
+            +------+---------------------------+------+
+            | core: certificate manager (api::tls)    |
+            |  - certificates + encrypted keys in DB  |
+            |  - TLS generation counter               |
+            +-------------------+---------------------+
+                                | /internal/v1/tls (Unix socket, bearer token)
+                                | long-poll; next poll acknowledges
+                                v
+            +-------------------+---------------------+
+            | proxy: CertStore (ArcSwap)              |
+            |  - SNI -> CertifiedKey (exact, *.x)     |
+            |  - HTTP-01 token -> key authorization   |
+            |  - cache proxy/tls.json (0600)          |
+            +-----------------------------------------+
+```
+
+- **Selection.** rustls calls `SniResolver::resolve` during each handshake.
+  It does one lock-free load and looks up the exact name, then the one-label
+  wildcard. No SNI or an unknown name returns no certificate, and the
+  handshake fails.
+- **Replacement.** Every snapshot builds a complete new map, validating each
+  certificate, and swaps it in. Open connections keep their certificate; new
+  handshakes use the new one. An invalid certificate is skipped and counted
+  without affecting the others.
+- **Routing over TLS.** SNI only selects the certificate. The route is still
+  chosen from the `Host` header (or `:authority` for HTTP/2), with the same
+  validation as plain HTTP, so an unknown Host gets the safe 404.
+- **Issuance.** The manager runs at startup, every `acme.check_interval_secs`
+  (default 1 h), and when a domain or setting changes. It takes one name at a
+  time. A name is skipped when an unexpired certificate covers it and is not
+  yet due (one third of its lifetime left, at most 30 days), or while its
+  backoff runs. Wildcard names use DNS-01; others use HTTP-01 unless DNS-01
+  is selected.
+- **HTTP-01.** Core adds the token, bumps the generation, and waits until
+  the proxy's next poll acknowledges that generation before telling the CA
+  the challenge is ready. The proxy answers
+  `/.well-known/acme-challenge/<token>` on HTTP for any host, before routing.
+- **Redirects.** HTTP→HTTPS redirects apply only while the proxy holds a
+  certificate for the host.
+
+Configuration (`[acme]` in `ambideploy.toml`): `enabled`, `directory`
+(`production`, `staging` or an https URL), `root_ca` (test CAs only),
+`check_interval_secs` and `dns_propagation_secs`. Environment overrides:
+`AMBIDEPLOY_ACME_ENABLED`, `AMBIDEPLOY_ACME_DIRECTORY` and
+`AMBIDEPLOY_ACME_ROOT_CA`. The account e-mail, challenge choice and
+Cloudflare token are set in the dashboard. The token is stored encrypted.
+
 ## Data and secrets
 
 | Path (native) | Contents | Owner |
@@ -160,6 +214,7 @@ same time:
 | `/opt/ambideploy/secrets/worker.token` | worker IPC token, 0640 | `ambideploy-worker:ambideploy` |
 | `/opt/ambideploy/secrets/proxy.token` | proxy IPC token, 0640 | `ambideploy-proxy:ambideploy` |
 | `/opt/ambideploy/proxy/routes.json` | last known good routes | `ambideploy-proxy` |
+| `/opt/ambideploy/proxy/tls.json` | last known good certificates and keys, 0600 | `ambideploy-proxy` |
 | `/opt/ambideploy/config/ambideploy.toml` | configuration | root, 0644 |
 
 Encryption and hashing:
@@ -167,6 +222,9 @@ Encryption and hashing:
 - Environment variable values are encrypted with AES-256-GCM. The additional
   authenticated data is `env:<app_id>:<key>`, so a ciphertext cannot be moved
   to another key.
+- Certificate private keys (AAD `certificate:<id>`), ACME account
+  credentials (`acme-account:<directory>`) and the Cloudflare token
+  (`setting:acme.cloudflare_token`) are encrypted the same way.
 - Passwords are hashed with Argon2id (19 MiB memory, t=2).
 - Session IDs and API tokens are stored only as SHA-256 hashes.
 
@@ -175,7 +233,8 @@ Encryption and hashing:
 | Decision | Reason |
 |---|---|
 | One multi-call binary | One artefact to download, verify, install and upgrade. Roles stay separate processes and users |
-| Pingora 0.9 with the `rustls` feature | Pure-Rust TLS, no OpenSSL. HTTPS with dynamic SNI (planned) will use rustls `ResolvesServerCert` |
+| Pingora 0.9 with the `rustls` feature | Pure-Rust TLS, no OpenSSL. Dynamic SNI through rustls `ResolvesServerCert` (`TlsSettings::set_cert_resolver`) |
+| ACME in core, certificates pushed to the proxy | The proxy needs no outbound access, database or master key. Keys reach it only over the local authenticated socket |
 | Routes pushed to the proxy over a long-poll Unix socket | The proxy needs no database or Docker access. Updates arrive in milliseconds without polling |
 | Server-rendered Leptos without hydration (for now) | The dashboard works with plain forms, CSRF tokens and no JavaScript. Hydration and live logs come later |
 | Compose install: core on the host network, proxy on a bridge network attached to project networks | Applications can't reach the control plane; the proxy reaches only explicitly managed networks |

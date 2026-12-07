@@ -31,6 +31,8 @@ pub struct Inner {
     pub secure_cookies: bool,
     /// Upper bound on how long to wait between deployment stages that drain.
     pub max_drain_secs: u64,
+    /// Certificates and ACME challenges published to the proxy.
+    pub tls: crate::tls::TlsHub,
 }
 
 impl std::ops::Deref for AppState {

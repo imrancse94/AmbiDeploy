@@ -8,11 +8,14 @@ use std::time::{Duration, Instant};
 
 use ambideploy_core::config::ProxyConfig;
 use ambideploy_core::routing::{LbPolicy, RouteConfig, RouteSnapshot, UpstreamConfig};
+use ambideploy_core::tls::{AcmeChallenge, TlsCertificate, TlsSnapshot};
 use ambideploy_proxy::{ProxyState, build_server, sync};
+use rustls::pki_types::pem::PemObject;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Fixture {
     proxy: SocketAddr,
+    https: SocketAddr,
     state: Arc<ProxyState>,
 }
 
@@ -178,8 +181,10 @@ fn fixture() -> &'static Fixture {
         let dead: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
 
         let port = free_port();
+        let https_port = free_port();
         let cfg = ProxyConfig {
             http_listen: format!("127.0.0.1:{port}").parse().unwrap(),
+            https_listen: format!("127.0.0.1:{https_port}").parse().unwrap(),
             max_body_bytes: 1024,
             health_check_interval_secs: 3600,
             health_check_failures: 1,
@@ -190,6 +195,8 @@ fn fixture() -> &'static Fixture {
         let state = ProxyState::new(cfg);
         let mut redirect = route("redir", "secure.test.local", "/", &[(a, 1)]);
         redirect.redirect_https = true;
+        let mut pending = route("pending", "pending.test.local", "/", &[(a, 1)]);
+        pending.redirect_https = true;
         let mut maint = route("maint", "maint.test.local", "/", &[(a, 1)]);
         maint.maintenance = true;
         let mut nows = route("nows", "nows.test.local", "/", &[(a, 1)]);
@@ -207,12 +214,15 @@ fn fixture() -> &'static Fixture {
                 route("failover", "failover.test.local", "/", &[(dead, 1), (a, 1)]),
                 route("empty", "empty.test.local", "/", &[]),
                 redirect,
+                pending,
+                route("rotate", "rotate.test.local", "/", &[(a, 1)]),
                 maint,
                 nows,
                 big,
             ],
         };
         assert!(sync::apply(&state, &snap));
+        state.certs.apply(&tls_snapshot(1, "rotate-1"));
         let server = build_server(state.clone(), None, None);
         std::thread::spawn(move || server.run_forever());
         let proxy: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -221,7 +231,16 @@ fn fixture() -> &'static Fixture {
             assert!(Instant::now() < deadline, "proxy did not start");
             std::thread::sleep(Duration::from_millis(50));
         }
-        Fixture { proxy, state }
+        let https: SocketAddr = format!("127.0.0.1:{https_port}").parse().unwrap();
+        while TcpStream::connect(https).is_err() {
+            assert!(Instant::now() < deadline, "HTTPS listener did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Fixture {
+            proxy,
+            https,
+            state,
+        }
     })
 }
 
@@ -340,6 +359,14 @@ fn forwarded_headers_are_sanitized() {
 }
 
 #[test]
+fn https_redirect_waits_for_a_certificate() {
+    // redirect_https is set, but no certificate covers this host yet: keep
+    // serving HTTP rather than sending visitors to a failing handshake.
+    let (s, text) = get("pending.test.local", "/");
+    assert_eq!(s, 200, "{text}");
+}
+
+#[test]
 fn https_redirect_uses_normalized_host() {
     let (s, text) = get("Secure.Test.Local", "/path?q=1");
     assert_eq!(s, 308);
@@ -351,6 +378,255 @@ fn https_redirect_uses_normalized_host() {
     // ACME challenges are not redirected
     let (s, _) = get("secure.test.local", "/.well-known/acme-challenge/abc");
     assert_eq!(s, 200);
+}
+
+// ------------------------------------------------------------------ TLS
+
+struct TestCa {
+    pem: String,
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+}
+
+fn test_ca() -> &'static TestCa {
+    static CA: OnceLock<TestCa> = OnceLock::new();
+    CA.get_or_init(|| {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        p.distinguished_name
+            .push(rcgen::DnType::CommonName, "AmbiDeploy test CA");
+        let cert = p.self_signed(&key).unwrap();
+        TestCa {
+            pem: cert.pem(),
+            issuer: rcgen::Issuer::new(p, key),
+        }
+    })
+}
+
+/// A certificate for `names` issued by the test CA.
+fn leaf(id: &str, names: &[&str]) -> TlsCertificate {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let p = rcgen::CertificateParams::new(names.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        .unwrap();
+    let cert = p.signed_by(&key, &test_ca().issuer).unwrap();
+    TlsCertificate {
+        id: id.into(),
+        names: names.iter().map(|s| s.to_string()).collect(),
+        cert_pem: cert.pem(),
+        key_pem: key.serialize_pem(),
+        not_after: i64::MAX,
+    }
+}
+
+const TOKEN: &str = "tok_LoqXcYV8q5ONbJQxbmR7SC";
+
+/// Base certificate set; `rotate` names the certificate id for
+/// rotate.test.local so tests can hot-replace it.
+fn tls_snapshot(generation: u64, rotate: &str) -> TlsSnapshot {
+    static BASE: OnceLock<Vec<TlsCertificate>> = OnceLock::new();
+    static ROTATE: OnceLock<std::sync::Mutex<HashMap<String, TlsCertificate>>> = OnceLock::new();
+    let mut certs = BASE
+        .get_or_init(|| {
+            vec![
+                leaf("app", &["app.test.local"]),
+                leaf("secure", &["secure.test.local"]),
+                leaf("wild", &["*.wild.test.local"]),
+            ]
+        })
+        .clone();
+    let mut rot = ROTATE.get_or_init(Default::default).lock().unwrap();
+    certs.push(
+        rot.entry(rotate.to_string())
+            .or_insert_with(|| leaf(rotate, &["rotate.test.local"]))
+            .clone(),
+    );
+    TlsSnapshot {
+        generation,
+        certificates: certs,
+        challenges: vec![AcmeChallenge {
+            token: TOKEN.into(),
+            key_authorization: format!("{TOKEN}.thumbprint"),
+        }],
+    }
+}
+
+fn client_config(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    let ca = rustls::pki_types::CertificateDer::from_pem_slice(test_ca().pem.as_bytes()).unwrap();
+    roots.add(ca).unwrap();
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        #[allow(deprecated)]
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    Arc::new(cfg)
+}
+
+/// TLS-connect with `sni`, send one HTTP/1.1 request, return
+/// (leaf certificate DER, status, response).
+fn https_get(sni: &str, host: &str, path: &str) -> std::io::Result<(Vec<u8>, u16, String)> {
+    let f = fixture();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let tcp = tokio::net::TcpStream::connect(f.https).await?;
+        let connector = tokio_rustls::TlsConnector::from(client_config(&[b"http/1.1"]));
+        let name = rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap();
+        let mut tls = connector.connect(name, tcp).await?;
+        let leaf = tls.get_ref().1.peer_certificates().unwrap()[0].to_vec();
+        tls.write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await?;
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut out)).await;
+        let text = String::from_utf8_lossy(&out).to_string();
+        let status = text
+            .split(' ')
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        Ok((leaf, status, text))
+    })
+}
+
+fn der_of(c: &TlsCertificate) -> Vec<u8> {
+    rustls::pki_types::CertificateDer::from_pem_slice(c.cert_pem.as_bytes())
+        .unwrap()
+        .to_vec()
+}
+
+#[test]
+fn https_selects_certificate_by_sni_and_proxies() {
+    let snap = tls_snapshot(0, "rotate-1");
+    let (cert, status, text) = https_get("app.test.local", "app.test.local", "/").unwrap();
+    assert_eq!(
+        cert,
+        der_of(&snap.certificates[0]),
+        "served the app certificate"
+    );
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("id=a"), "{text}");
+    assert!(text.contains("proto=https"), "{text}");
+
+    let (cert, status, _) = https_get("x.wild.test.local", "x.wild.test.local", "/").unwrap();
+    assert_eq!(cert, der_of(&snap.certificates[2]), "wildcard certificate");
+    assert_eq!(status, 200);
+
+    // A route that redirects HTTP must not redirect HTTPS.
+    let (_, status, _) = https_get("secure.test.local", "secure.test.local", "/").unwrap();
+    assert_eq!(status, 200);
+}
+
+#[test]
+fn unknown_sni_fails_the_handshake() {
+    assert!(https_get("nope.test.local", "nope.test.local", "/").is_err());
+    // A name routed over HTTP but without a certificate.
+    assert!(https_get("pending.test.local", "pending.test.local", "/").is_err());
+    // An IP address sends no SNI.
+    assert!(https_get("127.0.0.1", "app.test.local", "/").is_err());
+    assert!(
+        fixture()
+            .state
+            .certs
+            .unknown_sni_total
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 3
+    );
+}
+
+#[test]
+fn https_host_header_must_have_a_route() {
+    // SNI selects the certificate, but routing still uses the Host header:
+    // an unknown Host gets the safe 404, never another site's upstream.
+    let (_, status, text) = https_get("app.test.local", "unknown.test.local", "/").unwrap();
+    assert_eq!(status, 404, "{text}");
+}
+
+#[test]
+fn certificates_are_hot_replaced() {
+    let f = fixture();
+    let first = tls_snapshot(0, "rotate-1");
+    let (cert, _, _) = https_get("rotate.test.local", "rotate.test.local", "/").unwrap();
+    assert_eq!(cert, der_of(&first.certificates[3]));
+
+    let second = tls_snapshot(2, "rotate-2");
+    f.state.certs.apply(&second);
+    let (cert, status, _) = https_get("rotate.test.local", "rotate.test.local", "/").unwrap();
+    assert_eq!(
+        cert,
+        der_of(&second.certificates[3]),
+        "new handshakes get the new certificate"
+    );
+    assert_eq!(status, 200);
+    // Restore for other tests.
+    f.state.certs.apply(&tls_snapshot(3, "rotate-1"));
+}
+
+#[test]
+fn acme_http01_challenge_is_answered_on_http_only() {
+    let (s, text) = get(
+        "any-host.test.local",
+        &format!("/.well-known/acme-challenge/{TOKEN}"),
+    );
+    assert_eq!(s, 200, "{text}");
+    assert!(text.ends_with(&format!("{TOKEN}.thumbprint")), "{text}");
+    // Unknown tokens go to the application like any other path.
+    let (s, text) = get(
+        "app.test.local",
+        "/.well-known/acme-challenge/unknown_token_123456",
+    );
+    assert_eq!(s, 200);
+    assert!(text.contains("id=a"), "{text}");
+    // Over HTTPS the token is not served by the proxy.
+    let (_, _, text) = https_get(
+        "app.test.local",
+        "app.test.local",
+        &format!("/.well-known/acme-challenge/{TOKEN}"),
+    )
+    .unwrap();
+    assert!(text.contains("id=a"), "{text}");
+}
+
+#[test]
+fn http2_is_negotiated_and_proxied() {
+    let f = fixture();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let tcp = tokio::net::TcpStream::connect(f.https).await.unwrap();
+        let connector = tokio_rustls::TlsConnector::from(client_config(&[b"h2", b"http/1.1"]));
+        let name = rustls::pki_types::ServerName::try_from("app.test.local").unwrap();
+        let tls = connector.connect(name, tcp).await.unwrap();
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+        let (mut send, conn) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            hyper_util::rt::TokioIo::new(tls),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(conn);
+        let req = http::Request::builder()
+            .uri("https://app.test.local/h2")
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let resp = send.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("id=a") && body.contains("path=/h2"), "{body}");
+    });
 }
 
 #[test]

@@ -42,6 +42,13 @@ In the dashboard: **Projects → New project**, then **Applications → New
 application** (image, internal port, replicas, limits), add a domain and press
 **Deploy**. Point the domain's DNS `A`/`AAAA` record at the server.
 
+HTTPS is on by default for new domains. AmbiDeploy requests a Let's Encrypt
+certificate (HTTP-01 on port 80) and renews it automatically. You can also
+upload your own certificate. Wildcard domains need a Cloudflare API token
+for DNS-01. See **SSL Certificates** in the dashboard and
+[INSTALL.md](INSTALL.md#https-certificates). Requesting certificates accepts
+the CA's subscriber agreement.
+
 Or with the CLI and an API token. Tokens are created through the API with a
 logged-in session (a dashboard page for them is pending):
 
@@ -59,6 +66,8 @@ ambideploy app deployments <app-id>
 ambideploy app logs <deployment-id>
 ambideploy app rollback <deployment-id>
 ambideploy proxy status
+ambideploy ssl status
+ambideploy ssl renew [domain]
 ```
 
 ## Develop locally

@@ -75,11 +75,22 @@ fn handle(
     let table = state.table.load();
     let unhealthy = state.health.unhealthy_set();
     match req.uri().path() {
-        "/metrics" => resp(
-            200,
-            "text/plain; version=0.0.4",
-            state.metrics.render(table.len(), unhealthy.len()),
-        ),
+        "/metrics" => {
+            let mut body = state.metrics.render(table.len(), unhealthy.len());
+            let c = &state.certs;
+            use std::sync::atomic::Ordering::Relaxed;
+            body.push_str(&format!(
+                "# HELP ambideploy_proxy_tls_certificates Certificates being served.\n# TYPE ambideploy_proxy_tls_certificates gauge\nambideploy_proxy_tls_certificates {}\n\
+                 # HELP ambideploy_proxy_tls_handshakes_total TLS handshakes that reached certificate selection.\n# TYPE ambideploy_proxy_tls_handshakes_total counter\nambideploy_proxy_tls_handshakes_total {}\n\
+                 # HELP ambideploy_proxy_tls_unknown_sni_total Handshakes refused because no certificate matched the SNI name.\n# TYPE ambideploy_proxy_tls_unknown_sni_total counter\nambideploy_proxy_tls_unknown_sni_total {}\n\
+                 # HELP ambideploy_proxy_tls_rejected_certificates_total Certificates skipped as invalid.\n# TYPE ambideploy_proxy_tls_rejected_certificates_total counter\nambideploy_proxy_tls_rejected_certificates_total {}\n",
+                c.certificate_count(),
+                c.handshakes_total.load(Relaxed),
+                c.unknown_sni_total.load(Relaxed),
+                c.rejected_total.load(Relaxed),
+            ));
+            resp(200, "text/plain; version=0.0.4", body)
+        }
         "/status" => {
             let routes: Vec<_> = table
                 .all_routes()
@@ -100,6 +111,10 @@ fn handle(
             let body = serde_json::json!({
                 "version": table.version,
                 "routes": routes,
+                "tls": {
+                    "generation": state.certs.generation(),
+                    "certificates": state.certs.certificate_count(),
+                },
             });
             resp(200, "application/json", body.to_string())
         }

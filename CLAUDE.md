@@ -1388,8 +1388,8 @@ The final deliverable must be a functional, secure, tested, installable, Rust-ba
 
 Detailed status, pending work and measured benchmarks: [PROGRESS.md](PROGRESS.md). Design: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-Done (verified): foundation, privileged worker for image apps, Pingora HTTP proxy, control plane API and auth, SSR dashboard, image deployment engine with zero-downtime switch and rollback, native installer, Compose install, CI and release workflows.
-Next: Phase 4 (HTTPS listener, dynamic SNI via rustls `ResolvesServerCert`, instant-acme HTTP-01/DNS-01, renewal); then Git/Dockerfile/Compose deployment sources and webhooks.
+Done (verified): foundation, privileged worker for image apps, Pingora HTTP proxy, control plane API and auth, SSR dashboard, image deployment engine with zero-downtime switch and rollback, native installer, Compose install, CI and release workflows, Phase 4 HTTPS (listener, SNI resolver, hot replacement, uploads, redirects, ACME manager code).
+Next: verify ACME end to end against Pebble or Let's Encrypt staging (running the Pebble containers was blocked here); then Git/Dockerfile/Compose deployment sources and webhooks.
 
 Working notes:
 
@@ -1400,4 +1400,6 @@ Working notes:
 - Docker tests: `AMBIDEPLOY_DOCKER_TESTS=1 cargo test --workspace`. They create only `io.ambideploy.managed=true` resources and clean up.
 - Disposable Linux install test: `orb create ubuntu:noble <name>`, copy the Linux binary out of the Docker image, run `sudo ./ambideploy install --install-docker` in the VM, then `orb delete <name>`.
 - Release URLs use `github.com/ambideploy/ambideploy` (the `repository` field in `Cargo.toml`). Change them together if the repository moves.
-- Never claim HTTPS, ACME, Git builds, backups or multi-server support until they are implemented and tested.
+- TLS: ACME runs in core (`crates/api/src/tls.rs`, protocol in `crates/acme`); the proxy gets certificates and HTTP-01 answers via `/internal/v1/tls` on the routes socket and selects by SNI (`crates/proxy/src/tls.rs`). rustls uses ring (Pingora's provider); `ring::default_provider` is deprecated in rustls 0.23.48 and allowed explicitly.
+- `ambideploy dev` uses Let's Encrypt staging; set `AMBIDEPLOY_ACME_ENABLED=false` for local tests with domains you don't control.
+- Never claim automatic certificate issuance works against a real CA, Git builds, backups or multi-server support until they are implemented and tested.

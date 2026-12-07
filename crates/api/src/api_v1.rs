@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{self, ApiUser, ClientIp};
 use crate::error::{ApiError, ApiResult};
-use crate::service::{self, AppInput, DomainInput, EnvInput, ProjectInput};
+use crate::service::{self, AppInput, DomainInput, DomainTlsInput, EnvInput, ProjectInput};
 use crate::state::AppState;
 
 fn ok<T: Serialize>(v: T) -> Json<Value> {
@@ -279,6 +279,80 @@ async fn add_domain(
     ))
 }
 
+async fn update_domain(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+    Json(i): Json<DomainTlsInput>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(service::update_domain_tls(&st, &u, &id, i).await?))
+}
+
+async fn list_certificates(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(crate::tls::list_certificates(&st).await?))
+}
+
+async fn upload_certificate(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Json(i): Json<crate::tls::UploadInput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    Ok((
+        StatusCode::CREATED,
+        ok(crate::tls::upload(&st, &u, i).await?),
+    ))
+}
+
+async fn delete_certificate(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    crate::tls::delete(&st, &u, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn certificate_status(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(crate::tls::status(&st).await?))
+}
+
+#[derive(Deserialize)]
+struct RenewInput {
+    #[serde(default)]
+    domain: Option<String>,
+}
+
+async fn renew_certificates(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Json(i): Json<RenewInput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let names = crate::tls::renew(&st, &u, i.domain).await?;
+    Ok((StatusCode::ACCEPTED, ok(json!({ "queued": names }))))
+}
+
+async fn get_acme_settings(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+) -> ApiResult<Json<Value>> {
+    u.require_admin()?;
+    Ok(ok(crate::tls::get_settings(&st).await?))
+}
+
+async fn put_acme_settings(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Json(i): Json<crate::tls::AcmeSettingsInput>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(crate::tls::put_settings(&st, &u, i).await?))
+}
+
 async fn delete_domain(
     State(st): State<AppState>,
     ApiUser(u): ApiUser,
@@ -470,7 +544,18 @@ pub fn router() -> Router<AppState> {
         )
         .route("/applications/{id}/deploy", post(deploy))
         .route("/domains", get(list_domains))
-        .route("/domains/{id}", delete(delete_domain))
+        .route("/domains/{id}", delete(delete_domain).patch(update_domain))
+        .route(
+            "/certificates",
+            get(list_certificates).post(upload_certificate),
+        )
+        .route("/certificates/status", get(certificate_status))
+        .route("/certificates/renew", post(renew_certificates))
+        .route(
+            "/certificates/settings",
+            get(get_acme_settings).put(put_acme_settings),
+        )
+        .route("/certificates/{id}", delete(delete_certificate))
         .route("/deployments", get(list_deployments))
         .route("/deployments/{id}", get(get_deployment))
         .route("/deployments/{id}/logs", get(deployment_logs))

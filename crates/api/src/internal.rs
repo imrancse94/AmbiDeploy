@@ -84,6 +84,37 @@ async fn routes(State(st): State<InternalState>, Query(q): Query<RoutesQuery>) -
     }
 }
 
+#[derive(Deserialize)]
+struct TlsQuery {
+    #[serde(default)]
+    after: u64,
+    #[serde(default)]
+    wait: u64,
+}
+
+/// Long-poll for TLS material: 200 + snapshot when the generation differs
+/// from `after`, otherwise wait up to `wait` seconds and answer 204. Asking
+/// with `after = current` acknowledges that the proxy applied it.
+async fn tls(State(st): State<InternalState>, Query(q): Query<TlsQuery>) -> Response {
+    let hub = &st.app.tls;
+    let mut rx = hub.generation.subscribe();
+    if *rx.borrow() == q.after {
+        hub.acknowledge(q.after);
+        let wait = Duration::from_secs(q.wait.min(30));
+        let _ = tokio::time::timeout(wait, rx.wait_for(|g| *g != q.after)).await;
+    }
+    if hub.current() == q.after {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    match crate::tls::snapshot(&st.app).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "cannot build TLS snapshot");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 pub async fn serve_routes_socket(
     socket: &Path,
     app: AppState,
@@ -105,6 +136,7 @@ pub async fn serve_routes_socket(
     };
     let router = Router::new()
         .route("/internal/v1/routes", get(routes))
+        .route("/internal/v1/tls", get(tls))
         .layer(middleware::from_fn_with_state(st.clone(), auth))
         .with_state(st);
     tracing::info!(socket = %socket.display(), "route sync socket listening");

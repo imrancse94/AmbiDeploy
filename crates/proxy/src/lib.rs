@@ -12,6 +12,7 @@ pub mod health;
 pub mod metrics;
 pub mod pages;
 pub mod sync;
+pub mod tls;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -88,6 +89,7 @@ pub struct ProxyState {
     pub metrics: Arc<Metrics>,
     pub cfg: ProxyConfig,
     pub trusted: Vec<IpNet>,
+    pub certs: Arc<tls::CertStore>,
 }
 
 impl ProxyState {
@@ -109,6 +111,7 @@ impl ProxyState {
             }),
             health: Arc::new(HealthState::new(cfg.health_check_failures)),
             metrics: Arc::new(Metrics::default()),
+            certs: Arc::new(tls::CertStore::default()),
             trusted,
             cfg,
         })
@@ -176,6 +179,18 @@ async fn respond_html(session: &mut Session, status: u16, body: &'static str) ->
     Ok(())
 }
 
+async fn respond_text(session: &mut Session, status: u16, body: String) -> Result<()> {
+    let mut resp = ResponseHeader::build(status, Some(4))?;
+    resp.insert_header("content-type", "text/plain")?;
+    resp.insert_header("content-length", body.len().to_string())?;
+    resp.insert_header("cache-control", "no-store")?;
+    session.write_response_header(Box::new(resp), false).await?;
+    session
+        .write_response_body(Some(Bytes::from(body)), true)
+        .await?;
+    Ok(())
+}
+
 fn is_tls(digest: Option<&Digest>) -> bool {
     digest.is_some_and(|d| d.ssl_digest.is_some())
 }
@@ -214,6 +229,22 @@ impl ProxyHttp for AmbiProxy {
             .and_then(|a| a.as_inet())
             .map(|a| a.ip());
 
+        // ACME HTTP-01: answer challenges the control plane is validating,
+        // for any host, before routing (an app in maintenance can still
+        // renew). Unknown tokens fall through to the application.
+        if !ctx.tls
+            && let Some(token) = session
+                .req_header()
+                .uri
+                .path()
+                .strip_prefix(ACME_CHALLENGE_PREFIX)
+            && let Some(key_auth) = self.state.certs.challenge(token)
+        {
+            ctx.status = 200;
+            respond_text(session, 200, key_auth).await?;
+            return Ok(true);
+        }
+
         let req = session.req_header();
         // Request smuggling: Pingora's HTTP/1 parser rejects invalid framing
         // and, for CL+TE, drops CL and disables keep-alive (RFC 9112 6.3).
@@ -244,8 +275,14 @@ impl ProxyHttp for AmbiProxy {
         };
         ctx.host = host;
 
-        // HTTP -> HTTPS redirect (ACME HTTP-01 challenges stay on HTTP).
-        if !ctx.tls && route.config.redirect_https && !path.starts_with(ACME_CHALLENGE_PREFIX) {
+        // HTTP -> HTTPS redirect, only once a certificate for this host is
+        // actually served (a pending first issuance must not break the
+        // site). ACME HTTP-01 paths stay on HTTP.
+        if !ctx.tls
+            && route.config.redirect_https
+            && !path.starts_with(ACME_CHALLENGE_PREFIX)
+            && self.state.certs.has_cert(&ctx.host)
+        {
             let pq = req.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
             let location = format!("https://{}{}", ctx.host, pq);
             let mut resp = ResponseHeader::build(308, Some(3))?;
@@ -497,9 +534,12 @@ impl ProxyHttp for AmbiProxy {
     }
 }
 
-/// Build the Pingora server: HTTP listener, background route sync, active
-/// health checks and the admin socket. TLS listener is added by the caller
-/// once certificates are configured.
+/// Build the Pingora server: HTTP and HTTPS listeners, background route and
+/// certificate sync, active health checks and the admin socket.
+///
+/// The HTTPS listener always runs. Certificates are chosen per connection by
+/// SNI from the [`tls::CertStore`]; a name without a certificate fails the
+/// handshake. HTTP/2 is offered via ALPN alongside HTTP/1.1.
 pub fn build_server(
     state: Arc<ProxyState>,
     sync: Option<sync::SyncConfig>,
@@ -523,6 +563,11 @@ pub fn build_server(
         "ambideploy-proxy",
     );
     http.add_tcp(&state.cfg.http_listen.to_string());
+    let mut tls = pingora::listeners::tls::TlsSettings::intermediate("", "")
+        .expect("TLS settings without files cannot fail");
+    tls.set_cert_resolver(Arc::new(tls::SniResolver(state.certs.clone())));
+    tls.enable_h2();
+    http.add_tls_with_settings(&state.cfg.https_listen.to_string(), None, tls);
     server.add_service(http);
 
     let bg = BackgroundTasks {
@@ -553,7 +598,8 @@ impl pingora::services::background::BackgroundService for BackgroundTasks {
             Duration::from_secs(self.state.cfg.health_check_interval_secs.max(1)),
         ));
         if let Some(s) = self.sync.clone() {
-            tasks.spawn(sync::run(s, self.state.clone()));
+            tasks.spawn(sync::run(s.clone(), self.state.clone()));
+            tasks.spawn(sync::run_tls(s, self.state.clone()));
         }
         if let Some((p, t)) = self.admin.clone() {
             tasks.spawn(admin::serve(p, self.state.clone(), t));

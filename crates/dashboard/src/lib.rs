@@ -35,6 +35,7 @@ const NAV: &[(&str, &str, &str)] = &[
     ("containers", "/containers", "Containers"),
     ("proxy", "/proxy", "Reverse Proxy"),
     ("domains", "/domains", "Domains"),
+    ("certificates", "/certificates", "SSL Certificates"),
     ("audit", "/audit", "Audit Log"),
 ];
 
@@ -150,7 +151,8 @@ pub fn fmt_bytes(b: u64) -> String {
 /// CSS class for a deployment status pill.
 pub fn status_class(status: &str) -> &'static str {
     match status {
-        "SUCCESS" | "running" | "healthy" => "pill ok",
+        "SUCCESS" | "running" | "healthy" | "valid" => "pill ok",
+        "failed" | "expired" => "pill err",
         "FAILED" | "exited" | "dead" | "unhealthy" => "pill err",
         "CANCELLED" | "ROLLED_BACK" | "stopped" | "removed" => "pill muted",
         _ => "pill warn",

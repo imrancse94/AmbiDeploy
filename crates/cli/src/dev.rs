@@ -30,6 +30,8 @@ pub fn config_for(opts: &DevOptions) -> Result<(Config, PathBuf), String> {
         .parse()
         .map_err(|e| format!("{e}"))?;
     cfg.proxy.https_listen = "127.0.0.1:8443".parse().expect("static");
+    // Development never requests production certificates.
+    cfg.acme.directory = "staging".into();
     cfg.proxy.routes_socket = run.join("routes.sock");
     cfg.proxy.admin_socket = run.join("proxy.sock");
     cfg.worker.socket = run.join("worker.sock");
@@ -72,7 +74,10 @@ pub fn run(opts: DevOptions) -> Result<(), String> {
     children.push(("proxy", spawn(&exe, "proxy", &path)?));
     println!("AmbiDeploy dev environment");
     println!("  dashboard : http://{}", cfg.core.listen);
-    println!("  proxy     : http://{}  (Pingora)", cfg.proxy.http_listen);
+    println!(
+        "  proxy     : http://{}  https://{}  (Pingora)",
+        cfg.proxy.http_listen, cfg.proxy.https_listen
+    );
     println!("  data      : {}", cfg.base_dir.display());
     println!("Press Ctrl-C to stop.");
 
