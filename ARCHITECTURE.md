@@ -349,7 +349,10 @@ Cloudflare token are set in the dashboard. The token is stored encrypted.
 
 | Path (native) | Contents | Owner |
 |---|---|---|
-| `/opt/ambideploy/data/ambideploy.db` | SQLite (WAL) | `ambideploy` |
+| `/opt/ambideploy/data/ambideploy.db` | SQLite (WAL), in a 0700 directory | `ambideploy` |
+| `/opt/ambideploy/backups/` | backups, 0700 (`pre-update/` written by root during `ambideploy update`) | `ambideploy` |
+| `/opt/ambideploy/bin/ambideploy{,.previous}` | installed binary and the one before the last update | root |
+| `/opt/ambideploy/update/state.json` | rollback point: previous version and its pre-update backup | root |
 | `/opt/ambideploy/secrets/master.key` | 32-byte AES-256-GCM key, 0600 | `ambideploy` |
 | `/opt/ambideploy/secrets/worker.token` | worker IPC token, 0640 | `ambideploy-worker:ambideploy` |
 | `/opt/ambideploy/secrets/proxy.token` | proxy IPC token, 0640 | `ambideploy-proxy:ambideploy` |
@@ -376,6 +379,28 @@ Encryption and hashing:
 
 Backups live in `/opt/ambideploy/backups/{databases/<id>,control-plane}/`
 (owner `ambideploy`, directories 0700, files 0600).
+
+## Updates
+
+`ambideploy update` is run by the installed (old) binary. It verifies a
+signed manifest (Ed25519, keys built in at release time or listed in
+`[update] public_keys`), then the tarball checksum, and runs the new binary
+once. Then it:
+
+1. stops core and worker
+2. writes a master-key control-plane backup while the old schema is in
+   place
+3. swaps the binaries
+4. starts the services and health-checks them
+
+On failure, it puts the old binary back and restores the backup in-process.
+The old version itself does the restore, so the database is not migrated
+forward again.
+
+`ambideploy rollback` runs from the new binary. It reinstalls the previous
+binary and has *that* binary run `restore`, for the same reason. A failed
+update keeps the rollback point of the previous successful update. See
+[docs/updating.md](docs/updating.md).
 
 ## Decisions
 

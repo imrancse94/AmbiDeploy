@@ -15,6 +15,11 @@ pub mod worker_api;
 
 pub use error::CoreError;
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The release version. Release builds may set `AMBIDEPLOY_BUILD_VERSION`
+/// (for example `0.2.0-rc.1`); otherwise the crate version is used.
+pub const VERSION: &str = match option_env!("AMBIDEPLOY_BUILD_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
 #[cfg(feature = "ipc")]
 pub mod ipc;

@@ -12,6 +12,7 @@ mod docker_init;
 mod install;
 mod secrets;
 mod serve;
+mod update;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,7 +24,7 @@ use ambideploy_core::config::{Config, DEFAULT_BASE_DIR};
 #[derive(Parser)]
 #[command(
     name = "ambideploy",
-    version,
+    version = ambideploy_core::VERSION,
     about = "Self-hosted PaaS with a native Pingora reverse proxy"
 )]
 struct Cli {
@@ -133,6 +134,65 @@ enum Cmd {
         #[arg(long, env = "AMBIDEPLOY_CONFIG")]
         config: Option<PathBuf>,
     },
+    /// Update a native installation to a newer signed release
+    Update {
+        /// Release to install, e.g. v0.2.0 (default: the latest release)
+        #[arg(long)]
+        version: Option<String>,
+        /// Take release files from this directory or https:// base URL
+        /// instead of the GitHub release
+        #[arg(long)]
+        from: Option<String>,
+        /// Download and verify the release without changing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not ask for confirmation
+        #[arg(long, short)]
+        yes: bool,
+        /// Reinstall the same version
+        #[arg(long)]
+        force: bool,
+        #[arg(long, env = "AMBIDEPLOY_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Undo the last update: previous binary and pre-update database
+    Rollback {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, short)]
+        yes: bool,
+        #[arg(long, env = "AMBIDEPLOY_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Remove AmbiDeploy. Keeps application containers, volumes, data and
+    /// backups unless told otherwise
+    Uninstall {
+        /// Also remove application containers and networks
+        #[arg(long)]
+        remove_containers: bool,
+        /// Also remove application and database volumes (implies containers)
+        #[arg(long)]
+        remove_volumes: bool,
+        /// Also delete the database, master key, certificates, configuration
+        /// and system users
+        #[arg(long)]
+        purge: bool,
+        /// With --purge: also delete backups
+        #[arg(long)]
+        purge_backups: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, short)]
+        yes: bool,
+        #[arg(long, env = "AMBIDEPLOY_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Release tooling for maintainers (signing keys and manifests)
+    #[command(hide = true)]
+    Release {
+        #[command(subcommand)]
+        cmd: ReleaseCmd,
+    },
     /// Print the version
     Version,
     /// Exit 0 if the given local service answers (container health checks)
@@ -172,6 +232,38 @@ enum Cmd {
     Ssl {
         #[command(subcommand)]
         cmd: SslCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReleaseCmd {
+    /// Generate an Ed25519 release signing key (PKCS#8); prints the public key
+    Keygen { out: PathBuf },
+    /// Write and sign release-manifest.json for files in a directory
+    Sign {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        version: String,
+        #[arg(long, default_value = "")]
+        commit: String,
+        #[arg(long, default_value = "")]
+        image: String,
+        /// Signing key file; otherwise AMBIDEPLOY_RELEASE_SIGNING_KEY (base64 PKCS#8)
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        /// File names inside --dir to list in the manifest
+        #[arg(required = true)]
+        files: Vec<String>,
+    },
+    /// Verify a release directory against a public key (hex)
+    Verify {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        public_key: String,
+        #[arg(long)]
+        version: String,
     },
 }
 
@@ -555,6 +647,99 @@ fn main() -> ExitCode {
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         }
+        Cmd::Update {
+            version,
+            from,
+            dry_run,
+            yes,
+            force,
+            config,
+        } => Config::load(config.as_deref()).and_then(|c| {
+            update::update(
+                &c,
+                update::UpdateOptions {
+                    version,
+                    from,
+                    dry_run,
+                    yes,
+                    force,
+                },
+            )
+        }),
+        Cmd::Rollback {
+            dry_run,
+            yes,
+            config,
+        } => Config::load(config.as_deref()).and_then(|c| update::rollback(&c, dry_run, yes)),
+        Cmd::Uninstall {
+            remove_containers,
+            remove_volumes,
+            purge,
+            purge_backups,
+            dry_run,
+            yes,
+            config,
+        } => Config::load(config.as_deref()).and_then(|c| {
+            update::uninstall(
+                &c,
+                update::UninstallOptions {
+                    remove_containers,
+                    remove_volumes,
+                    purge,
+                    purge_backups,
+                    dry_run,
+                    yes,
+                },
+            )
+        }),
+        Cmd::Release { cmd } => match cmd {
+            ReleaseCmd::Keygen { out } => update::keygen(&out).map(|pk| {
+                println!("Private key written to {} (keep it secret).", out.display());
+                println!("Public key: {pk}");
+            }),
+            ReleaseCmd::Sign {
+                dir,
+                version,
+                commit,
+                image,
+                key_file,
+                files,
+            } => {
+                let key = match key_file {
+                    Some(f) => std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display())),
+                    None => std::env::var("AMBIDEPLOY_RELEASE_SIGNING_KEY")
+                        .map(String::into_bytes)
+                        .map_err(|_| {
+                            "give --key-file or set AMBIDEPLOY_RELEASE_SIGNING_KEY".to_string()
+                        }),
+                };
+                key.and_then(|k| update::write_release(&dir, &version, &commit, &image, &files, &k))
+            }
+            ReleaseCmd::Verify {
+                dir,
+                public_key,
+                version,
+            } => {
+                let mut c = Config::default();
+                c.update.public_keys = vec![public_key];
+                update::trusted_keys(&c).and_then(|keys| {
+                    let stage = std::env::temp_dir()
+                        .join(format!("ambideploy-verify-{}", std::process::id()));
+                    let r = ["amd64", "arm64"].into_iter().try_for_each(|arch| {
+                        update::stage_release(
+                            &update::Source::Dir(dir.clone()),
+                            &version,
+                            &keys,
+                            arch,
+                            &stage.join(arch),
+                        )
+                        .map(|_| ())
+                    });
+                    let _ = std::fs::remove_dir_all(&stage);
+                    r.map(|()| println!("Release {version} verified (amd64 and arm64)."))
+                })
+            }
+        },
         Cmd::Backup {
             output,
             passphrase_file,

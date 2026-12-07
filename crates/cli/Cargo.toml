@@ -30,3 +30,12 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 http-body-util.workspace = true
 bytes = "1"
+serde.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+url.workspace = true
+tar.workspace = true
+flate2.workspace = true
+ring = "0.17"
+hyper-rustls.workspace = true

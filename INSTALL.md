@@ -71,6 +71,7 @@ that a new binary takes effect.
 3. Checks that ports 80, 443 and 8000 are free. **It never stops or reconfigures
    an existing web server.** If a port is taken, it stops and tells you what to do.
 4. Creates `/opt/ambideploy/{data,secrets,certs,backups,logs,proxy,bin,config}`.
+   `data` and `backups` are readable only by the control-plane user.
 5. Creates the system users `ambideploy` (control plane), `ambideploy-worker`
    (the only one in the `docker` group) and `ambideploy-proxy`, plus the group
    `ambideploy-ipc` for the local sockets.
@@ -189,14 +190,17 @@ Automatic certificates have not yet been verified against a real CA (see
 
 ### Upgrading
 
-Download the new release as above and run `sudo ./ambideploy install` again.
-Secrets, configuration, the database and application containers are kept.
-Take a backup first: an automated `ambideploy update` with pre-update backup
-and rollback is not implemented yet.
-
 ```bash
-sudo ambideploy backup -o /root/before-upgrade.ambibak --passphrase-file /root/backup.pass
+sudo ambideploy update --dry-run   # download and verify the latest release
+sudo ambideploy update             # install it
+sudo ambideploy rollback           # undo the last update if needed
 ```
+
+`update` installs only releases whose manifest is signed with a trusted
+release key and whose tarball matches the manifest checksum. Before it
+changes anything, it takes a control-plane backup. If the new version does
+not become healthy, it rolls back automatically. Application containers keep
+running throughout. See [docs/updating.md](docs/updating.md).
 
 ### Backups
 
@@ -209,20 +213,21 @@ disaster recovery on a new server.
 
 ### Removing AmbiDeploy
 
-An `ambideploy uninstall` command is not implemented yet. To remove the
-services while **keeping** data, secrets and application containers:
-
 ```bash
-sudo systemctl disable --now ambideploy-proxy ambideploy-core ambideploy-worker
-sudo rm /etc/systemd/system/ambideploy-{proxy,core,worker}.service /etc/tmpfiles.d/ambideploy.conf
-sudo systemctl daemon-reload
-sudo rm /usr/local/bin/ambideploy
+sudo ambideploy uninstall --dry-run
+sudo ambideploy uninstall
 ```
 
-Application containers carry the label `io.ambideploy.managed=true` and keep
-running. List them with `docker ps --filter label=io.ambideploy.managed=true`.
-`/opt/ambideploy` still holds the database, master key and backups. Delete it
-only if you no longer need them.
+This removes the services and the binary. It keeps application containers,
+volumes, the database, master key and backups, so a later
+`ambideploy install` picks everything up again.
+
+- `--remove-containers` and `--remove-volumes` also delete AmbiDeploy-labelled
+  Docker resources.
+- `--purge` also deletes the control-plane state.
+- `--purge-backups` also deletes the backups.
+
+See [docs/updating.md](docs/updating.md#uninstall).
 
 ## Docker Compose installation
 

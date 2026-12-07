@@ -29,6 +29,37 @@ pub struct Config {
     pub proxy: ProxyConfig,
     #[serde(default)]
     pub acme: AcmeConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
+}
+
+/// `ambideploy update`: where releases come from and which keys may sign
+/// them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateConfig {
+    /// GitHub repository (`owner/name`) whose releases are installed.
+    #[serde(default = "default_update_repository")]
+    pub repository: String,
+    /// Extra Ed25519 public keys (hex) trusted to sign release manifests,
+    /// in addition to the key built into the binary.
+    #[serde(default)]
+    pub public_keys: Vec<String>,
+}
+
+pub const DEFAULT_UPDATE_REPOSITORY: &str = "ambideploy/ambideploy";
+
+fn default_update_repository() -> String {
+    DEFAULT_UPDATE_REPOSITORY.into()
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            repository: default_update_repository(),
+            public_keys: Vec::new(),
+        }
+    }
 }
 
 /// Automatic certificates. The account e-mail and Cloudflare token are
@@ -381,6 +412,7 @@ impl Default for Config {
             worker: WorkerConfig::default(),
             proxy: ProxyConfig::default(),
             acme: AcmeConfig::default(),
+            update: UpdateConfig::default(),
         }
     }
 }

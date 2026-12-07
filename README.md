@@ -21,6 +21,8 @@ Rust, with its own reverse proxy built on [Cloudflare Pingora](https://github.co
 > - managed PostgreSQL, MySQL, MariaDB, Redis, Valkey and MongoDB, with
 >   encrypted scheduled backups, S3-compatible offsite copies and restore
 > - control-plane backup and restore (`ambideploy backup` / `restore`)
+> - signed `ambideploy update` with rollback, and `uninstall` (tested with
+>   locally signed releases; no public release exists yet)
 >
 > Automatic certificate issuance has not yet been run against a real CA.
 > Multi-server support is **not implemented yet**.
@@ -117,6 +119,7 @@ cargo deny check
 - [INSTALL.md](INSTALL.md): native and Docker Compose installation, upgrading, removal
 - [docs/deploying.md](docs/deploying.md): images, Git, Compose, webhooks, private registries, GitHub Actions
 - [docs/databases-and-backups.md](docs/databases-and-backups.md): managed databases, backups, offsite storage, restore and disaster recovery
+- [docs/updating.md](docs/updating.md): update, rollback, uninstall, release signing
 - [docs/proxy.md](docs/proxy.md): reverse proxy limits, IP rules, header rules, error pages
 - [ARCHITECTURE.md](ARCHITECTURE.md): components, security boundaries, routing and deployment design
 - [SECURITY.md](SECURITY.md): threat model, hardening and how to report vulnerabilities

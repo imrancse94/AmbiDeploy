@@ -289,7 +289,7 @@ async fn dump_to_file(
         engine_version: Some(db.version.clone()),
         compression: engine.compress_dump().then(|| "gzip".to_string()),
         created_at: row.created_at,
-        ambideploy_version: env!("CARGO_PKG_VERSION").into(),
+        ambideploy_version: ambideploy_core::VERSION.into(),
         contents: Vec::new(),
     };
     let secret = state.secrets.backup_secret();
@@ -728,7 +728,7 @@ pub fn control_plane_header(backup_id: &str, created_at: i64, with_key: bool) ->
         engine_version: None,
         compression: Some("gzip".into()),
         created_at,
-        ambideploy_version: env!("CARGO_PKG_VERSION").into(),
+        ambideploy_version: ambideploy_core::VERSION.into(),
         contents,
     }
 }

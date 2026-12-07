@@ -384,15 +384,13 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
         )?;
     }
 
-    // ownership of state
-    p.run(
-        "chown",
-        &[
-            "-R",
-            &format!("{CORE_USER}:{CORE_USER}"),
-            &cfg.data_dir().display().to_string(),
-        ],
-    )?;
+    // ownership of state. The database and backups belong to core alone:
+    // other local users must not read them (0700).
+    for d in [cfg.data_dir(), cfg.backups_dir()] {
+        let d = d.display().to_string();
+        p.run("chown", &["-R", &format!("{CORE_USER}:{CORE_USER}"), &d])?;
+        p.run("chmod", &["0700", &d])?;
+    }
     p.run(
         "chown",
         &[

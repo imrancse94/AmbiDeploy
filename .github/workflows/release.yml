@@ -22,8 +22,17 @@ jobs:
           - { arch: amd64, runner: ubuntu-22.04 }
           - { arch: arm64, runner: ubuntu-22.04-arm }
     runs-on: ${{ matrix.runner }}
+    env:
+      # Built into the binary: `ambideploy update` trusts manifests signed
+      # by this key. Set the repository variable RELEASE_PUBLIC_KEY to the
+      # output of `ambideploy release keygen` (see docs/updating.md).
+      AMBIDEPLOY_RELEASE_PUBKEY: ${{ vars.RELEASE_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
+      - name: Require the release public key
+        run: test -n "$AMBIDEPLOY_RELEASE_PUBKEY" || { echo "set the RELEASE_PUBLIC_KEY repository variable"; exit 1; }
+      - name: Version reported by the binary (pre-releases included)
+        run: echo "AMBIDEPLOY_BUILD_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
       - name: Check tag matches crate version
         run: |
           v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
@@ -109,29 +118,27 @@ jobs:
           path: .
           format: spdx-json
           output-file: dist/ambideploy-sbom.spdx.json
-      - name: Checksums and release manifest
+      - name: Checksums and signed release manifest
         working-directory: dist
+        env:
+          # Ed25519 PKCS#8 private key, base64 (from `ambideploy release keygen`).
+          AMBIDEPLOY_RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
           set -eu
-          sha256sum ambideploy-linux-*.tar.gz ambideploy-linux-*.deb ambideploy-sbom.spdx.json > checksums.sha256
-          {
-            printf '{\n  "version": "%s",\n  "commit": "%s",\n  "image": "%s@%s",\n  "files": {\n' \
-              "$GITHUB_REF_NAME" "$GITHUB_SHA" "$IMAGE" "${{ needs.image.outputs.digest }}"
-            n=$(wc -l < checksums.sha256); i=0
-            while read -r sum file; do
-              i=$((i+1)); sep=","; [ $i -eq $n ] && sep=""
-              printf '    "%s": "sha256:%s"%s\n' "$file" "$sum" "$sep"
-            done < checksums.sha256
-            printf '  }\n}\n'
-          } > release-manifest.json
+          test -n "$AMBIDEPLOY_RELEASE_SIGNING_KEY" || { echo "set the RELEASE_SIGNING_KEY secret"; exit 1; }
+          bin=./ambideploy-linux-amd64/ambideploy
+          chmod +x "$bin"
+          FILES="ambideploy-linux-amd64.tar.gz ambideploy-linux-arm64.tar.gz ambideploy-linux-amd64.deb ambideploy-linux-arm64.deb ambideploy-sbom.spdx.json"
+          sha256sum $FILES > checksums.sha256
+          "$bin" release sign --dir . --version "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" \
+            --image "$IMAGE@${{ needs.image.outputs.digest }}" $FILES
+          "$bin" release verify --dir . --version "$GITHUB_REF_NAME" \
+            --public-key "${{ vars.RELEASE_PUBLIC_KEY }}"
           cat release-manifest.json
       - uses: sigstore/cosign-installer@v3
-      - name: Sign the release manifest (Sigstore keyless)
+      - name: Also sign the manifest with Sigstore (keyless, transparency log)
         working-directory: dist
-        run: |
-          cosign sign-blob --yes release-manifest.json \
-            --output-signature release-manifest.sig \
-            --output-certificate release-manifest.pem
+        run: cosign sign-blob --yes release-manifest.json --bundle release-manifest.sigstore.json
       - uses: softprops/action-gh-release@v2
         with:
           files: |
@@ -141,4 +148,4 @@ jobs:
             dist/checksums.sha256
             dist/release-manifest.json
             dist/release-manifest.sig
-            dist/release-manifest.pem
+            dist/release-manifest.sigstore.json

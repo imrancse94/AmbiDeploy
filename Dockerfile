@@ -16,6 +16,10 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
+# Optional: the release signing public key trusted by `ambideploy update`,
+# and a version override (pre-releases). Empty values are ignored.
+ARG AMBIDEPLOY_RELEASE_PUBKEY=
+ARG AMBIDEPLOY_BUILD_VERSION=
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked --bin ambideploy \

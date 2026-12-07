@@ -4,7 +4,7 @@ Status of AmbiDeploy against the phases in [CLAUDE.md](CLAUDE.md). This file
 is updated at every checkpoint. **Nothing is listed as done unless it is
 implemented and was exercised by tests or by a recorded manual run.**
 
-Last updated: 2026-12-07 (proxy hardening), version 0.1.0 (unreleased).
+Last updated: 2026-12-07 (update, rollback, uninstall), version 0.1.0 (unreleased).
 
 ## Phase status
 
@@ -19,7 +19,7 @@ Last updated: 2026-12-07 (proxy hardening), version 0.1.0 (unreleased).
 | 7. Deployment engine | **Done.** Image, Git (Dockerfile), pasted Dockerfile and Compose sources; registry and Git credentials; volumes; GitHub, GitLab and CI deploy webhooks; zero-downtime switching and rollback. Not done: GitHub App integration, branch and commit browsing in the UI, buildpacks (no Dockerfile) |
 | 8. Databases and backup | **Done.** PostgreSQL, MySQL, MariaDB, Redis, Valkey, MongoDB; encrypted dumps, schedules, retention, S3-compatible offsite copies, verify, restore with safety backup; control-plane backup and `ambideploy backup`/`restore`. Not done: application volume backups |
 | 9. Multi-server | **Not started** |
-| 10. Installation and distribution | **Mostly done.** Native installer, Compose install, CI and release workflows. Not done: `update`, `rollback`, `uninstall` commands |
+| 10. Installation and distribution | **Done.** Native installer, Compose install, CI and release workflows, signed `update`, `rollback`, `uninstall`. Not done: a published release (workflows have not run) |
 | 11. Security and optimization | **Ongoing.** Benchmarks below |
 
 ## Implemented and verified
@@ -242,6 +242,11 @@ Last updated: 2026-12-07 (proxy hardening), version 0.1.0 (unreleased).
   backups, registries, audit.
 
 **CLI commands**
+- Lifecycle: `update`, `rollback`, `uninstall` ([docs/updating.md](docs/updating.md)).
+  Tested in a disposable Ubuntu 24.04 arm64 VM with locally signed releases
+  (24 checks): signature, checksum and version refusals; update; automatic
+  rollback of a broken release; manual rollback; uninstall keeping data;
+  reinstall; purge leaving unrelated containers alone.
 - Backups: `backup` (`--passphrase-file` for portable backups), `restore`
   (`--dry-run`).
 - Certificates: `ssl list`, `ssl status`, `ssl renew`, `ssl inspect`.
@@ -283,8 +288,8 @@ Last updated: 2026-12-07 (proxy hardening), version 0.1.0 (unreleased).
 
 **Other features**
 - Multi-server agent: mTLS, enrollment, remote Docker.
-- Commands: `update`, `rollback` and `uninstall`.
-  Manual steps are in [INSTALL.md](INSTALL.md).
+- `update` against a real GitHub release; socket-handover proxy upgrade;
+  Docker Compose update automation.
 - Two-factor authentication, project-level permissions, teams.
 - OpenAPI document; WebSocket endpoints for live logs, terminal and metrics.
 - Monitoring history and alerts, Docker stats and event-driven container
@@ -298,7 +303,7 @@ Last updated: 2026-12-07 (proxy hardening), version 0.1.0 (unreleased).
 ## Tests
 
 `AMBIDEPLOY_DOCKER_TESTS=1 AMBIDEPLOY_NETWORK_TESTS=1 cargo test --workspace`
-passes all 152 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
+passes all 157 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
 `cargo deny check` also pass (2026-12-07). With `AMBIDEPLOY_DB_TEST_ENGINES=all`,
 the database test covers all six engines (last run for Phase 8).
 
@@ -316,7 +321,7 @@ the database test covers all six engines (last run for Phase 8).
 | security (certificate parsing, backup file format) | 12 |
 | dashboard | 3 |
 | worker unit / Docker integration / database engines (real Engine, labelled resources only) | 2 / 4 / 1 |
-| cli (systemd units, control-plane backup and restore) | 2 |
+| cli (systemd units, control-plane backup and restore, release signing and verification, uninstall plan) | 7 |
 
 `cargo audit`: no vulnerabilities; five unmaintained transitive crates (see
 [SECURITY.md](SECURITY.md)).

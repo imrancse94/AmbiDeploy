@@ -234,10 +234,23 @@ AmbiDeploy defends against:
 - `Cargo.lock` is committed and the toolchain is pinned.
 - CI runs `cargo audit` and `cargo deny check`: advisories, licenses, banned
   crates (OpenSSL), and crates.io as the only allowed source.
-- Releases publish SHA-256 checksums, a release manifest signed with Sigstore
-  (keyless, bound to the release workflow), an SPDX SBOM, and container images
-  signed with cosign with provenance attached. No mutable `latest` tag is
-  published.
+- Releases publish:
+  - SHA-256 checksums
+  - an SPDX SBOM
+  - a release manifest signed with Ed25519 (the release key) and with
+    Sigstore (keyless, bound to the release workflow)
+  - container images signed with cosign, with provenance attached
+
+  No mutable `latest` tag is published.
+- `ambideploy update` installs only releases whose manifest verifies against
+  a trusted Ed25519 key. The manifest must name the requested version, so an
+  older signed manifest cannot be replayed. The tarball must match the
+  manifest's SHA-256. Downloads use HTTPS only, including redirects, with
+  size limits. The tar entry must be a regular file named `ambideploy`.
+  Downgrades are refused; `rollback` restores the pre-update database
+  instead.
+- On native installs, the database and backup directories are owned by the
+  core user with mode 0700, so other local users cannot read them.
 
 ## Known limitations
 
