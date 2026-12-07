@@ -326,7 +326,9 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
     p.step("Configuring systemd services");
     p.write(
         Path::new("/etc/tmpfiles.d/ambideploy.conf"),
-        &format!("d /run/ambideploy 0770 root {IPC_GROUP} -\n"),
+        // setgid: sockets created inside inherit the IPC group, so core,
+        // worker and proxy can reach each other's sockets (and nothing else).
+        &format!("d /run/ambideploy 2770 root {IPC_GROUP} -\n"),
         0o644,
     )?;
     p.run(
@@ -375,16 +377,16 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
     // 15-18. database + services
     p.step("Initializing database and starting services");
     p.run("systemctl", &["daemon-reload"])?;
-    p.run(
-        "systemctl",
-        &["enable", "--now", "ambideploy-worker.service"],
-    )?;
-    p.run("systemctl", &["enable", "--now", "ambideploy-core.service"])?;
+    // enable + restart (not `enable --now`) so that re-running the installer
+    // applies a new binary, units or runtime-directory permissions. Order:
+    // worker, then core, then proxy. Application containers keep running.
+    let mut units = vec!["ambideploy-worker.service", "ambideploy-core.service"];
     if cfg.proxy.enabled {
-        p.run(
-            "systemctl",
-            &["enable", "--now", "ambideploy-proxy.service"],
-        )?;
+        units.push("ambideploy-proxy.service");
+    }
+    for u in units {
+        p.run("systemctl", &["enable", u])?;
+        p.run("systemctl", &["restart", u])?;
     }
     if o.dry_run {
         println!("\nDry run complete. No changes were made.");

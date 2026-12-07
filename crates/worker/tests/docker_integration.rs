@@ -55,11 +55,15 @@ async fn worker_runs_managed_container_end_to_end() {
     } else {
         UpstreamMode::ContainerIp
     };
+    // A stand-in for the proxy container of a Docker Compose installation:
+    // the worker must attach it to each project network it creates.
+    let ingress = format!("ambi-itest-ingress-{}", std::process::id());
     let docker = DockerOps::connect(&docker_socket(), mode)
         .unwrap()
         .negotiate()
         .await
-        .unwrap();
+        .unwrap()
+        .with_ingress(vec![ingress.clone()]);
     let dir = std::env::temp_dir().join(format!("ambi-w-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let sock = dir.join("worker.sock");
@@ -106,6 +110,16 @@ async fn worker_runs_managed_container_end_to_end() {
     let pulled: PullResponse = serde_json::from_slice(&r.body).unwrap();
     assert!(pulled.image_id.starts_with("sha256:"));
 
+    let out = std::process::Command::new("docker")
+        .args(["run", "-d", "--name", &ingress, IMAGE])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
     let project_id = uuid_like();
     let deployment_id = uuid_like();
     let run = RunRequest {
@@ -131,6 +145,20 @@ async fn worker_runs_managed_container_end_to_end() {
     .await;
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     let started: RunResponse = serde_json::from_slice(&r.body).unwrap();
+    let nets = std::process::Command::new("docker")
+        .args([
+            "inspect",
+            "-f",
+            "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+            &ingress,
+        ])
+        .output()
+        .unwrap();
+    let nets = String::from_utf8_lossy(&nets.stdout).to_string();
+    assert!(
+        nets.contains(&project_network(&project_id)),
+        "ingress container not attached: {nets}"
+    );
 
     // Running again with the same deterministic name replaces (idempotent retry).
     let r = call(
@@ -236,7 +264,10 @@ async fn worker_runs_managed_container_end_to_end() {
     .await;
     assert_eq!(r.status, 204);
 
-    // cleanup network created for the test project
+    // cleanup the ingress stand-in and the test project's network
+    let _ = std::process::Command::new("docker")
+        .args(["rm", "-f", &ingress])
+        .output();
     let _ = std::process::Command::new("docker")
         .args(["network", "rm", &project_network(&project_id)])
         .output();

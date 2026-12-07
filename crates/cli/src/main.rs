@@ -7,6 +7,7 @@
 
 mod client;
 mod dev;
+mod docker_init;
 mod install;
 mod secrets;
 mod serve;
@@ -109,6 +110,29 @@ enum Cmd {
     },
     /// Print the version
     Version,
+    /// Exit 0 if the given local service answers (container health checks)
+    #[command(hide = true)]
+    Healthcheck {
+        #[arg(value_enum)]
+        role: Role,
+        #[arg(long, env = "AMBIDEPLOY_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Initialise secrets for the Docker Compose installation (run by the
+    /// compose `init` service as root; not needed for native installs)
+    #[command(hide = true)]
+    DockerInit {
+        #[arg(long, env = "AMBIDEPLOY_CONFIG")]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = "/export/worker")]
+        worker_secrets: PathBuf,
+        #[arg(long, default_value = "/export/proxy")]
+        proxy_secrets: PathBuf,
+        #[arg(long, default_value_t = 10001)]
+        uid: u32,
+        #[arg(long, default_value_t = 10001)]
+        gid: u32,
+    },
     /// Manage applications (needs AMBIDEPLOY_TOKEN)
     App {
         #[command(subcommand)]
@@ -162,6 +186,61 @@ fn init_tracing() {
         .with_env_filter(filter)
         .with_target(true);
     if json { b.json().init() } else { b.init() }
+}
+
+/// Probe one local service: core over HTTP, worker and proxy over their
+/// authenticated Unix sockets.
+fn healthcheck(cfg: &Config, role: Role) -> Result<(), String> {
+    use std::time::Duration;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let t = Duration::from_secs(4);
+    let ok = rt.block_on(async {
+        match role {
+            Role::Core => Ok(ambideploy_core::ipc::http_probe(
+                cfg.core.listen,
+                "localhost",
+                Some("/api/v1/health"),
+                t,
+            )
+            .await),
+            Role::Worker => {
+                let token = secrets::read_token(&cfg.worker_token_path())?;
+                ambideploy_core::ipc::request(
+                    &cfg.worker.socket,
+                    "GET",
+                    "/v1/system",
+                    &token,
+                    None,
+                    t,
+                )
+                .await
+                .map(|r| r.is_success())
+                .map_err(|e| e.to_string())
+            }
+            Role::Proxy => {
+                let token = secrets::read_token(&cfg.proxy_token_path())?;
+                ambideploy_core::ipc::request(
+                    &cfg.proxy.admin_socket,
+                    "GET",
+                    "/status",
+                    &token,
+                    None,
+                    t,
+                )
+                .await
+                .map(|r| r.is_success())
+                .map_err(|e| e.to_string())
+            }
+        }
+    })?;
+    if ok {
+        Ok(())
+    } else {
+        Err("service is not healthy".into())
+    }
 }
 
 /// Create a setup token if no user exists yet; returns the setup URL.
@@ -253,6 +332,29 @@ fn doctor(cfg: &Config) -> Result<(), String> {
         cfg.proxy.routes_socket.exists(),
         "is ambideploy-core running?",
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dir_gid = cfg
+            .worker
+            .socket
+            .parent()
+            .and_then(|d| std::fs::metadata(d).ok())
+            .map(|m| m.gid());
+        let ok = [
+            &cfg.worker.socket,
+            &cfg.proxy.routes_socket,
+            &cfg.proxy.admin_socket,
+        ]
+        .iter()
+        .filter_map(|s| std::fs::metadata(s).ok())
+        .all(|m| Some(m.gid()) == dir_gid);
+        check(
+            "IPC sockets share the runtime directory's group",
+            ok,
+            "the runtime directory must be setgid (mode 2770): re-run `ambideploy install`, then `ambideploy restart`",
+        );
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -291,6 +393,26 @@ fn doctor(cfg: &Config) -> Result<(), String> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.cmd {
+        Cmd::Healthcheck { role, config } => {
+            Config::load(config.as_deref()).and_then(|cfg| healthcheck(&cfg, role))
+        }
+        Cmd::DockerInit {
+            config,
+            worker_secrets,
+            proxy_secrets,
+            uid,
+            gid,
+        } => Config::load(config.as_deref()).and_then(|cfg| {
+            docker_init::run(
+                &cfg,
+                &docker_init::Options {
+                    worker_secrets,
+                    proxy_secrets,
+                    service_uid: uid,
+                    service_gid: gid,
+                },
+            )
+        }),
         Cmd::Version => {
             println!(
                 "ambideploy {} ({}/{})",

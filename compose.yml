@@ -1,0 +1,140 @@
+# AmbiDeploy, Docker Compose installation (Linux host).
+#
+#   docker compose up -d
+#   docker compose exec core ambideploy setup-token   # first-time admin link
+#
+# Services and security boundaries:
+#   init    one-shot: creates secrets and gives each service only its own
+#   worker  the ONLY service with the Docker socket; no network at all
+#   core    API + dashboard; host network, bound to 127.0.0.1:8000
+#   proxy   Pingora on :80/:443; no Docker socket, no master key; the worker
+#           attaches it to each application's private project network
+#
+# Pin AMBIDEPLOY_IMAGE to a released version tag or digest in production.
+
+name: ambideploy
+
+x-image: &image ${AMBIDEPLOY_IMAGE:-ghcr.io/ambideploy/ambideploy:0.1.0}
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+services:
+  init:
+    image: *image
+    command: ["docker-init", "--worker-secrets", "/export/worker", "--proxy-secrets", "/export/proxy"]
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+    volumes:
+      - core-data:/opt/ambideploy/data
+      - core-secrets:/opt/ambideploy/secrets
+      - backups:/opt/ambideploy/backups
+      - worker-secrets:/export/worker
+      - proxy-secrets:/export/proxy
+
+  worker:
+    <<: *hardening
+    image: *image
+    command: ["serve", "worker"]
+    # Root with no capabilities: needed only to open the root-owned Docker
+    # socket. Docker socket access is equivalent to host root; this is the
+    # single privileged component. Primary group 10001 lets core reach the
+    # worker IPC socket.
+    user: "0:10001"
+    network_mode: none
+    depends_on:
+      init: { condition: service_completed_successfully }
+    environment:
+      AMBIDEPLOY_WORKER_INGRESS_CONTAINERS: ambideploy-proxy
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - worker-secrets:/opt/ambideploy/secrets:ro
+      - run:/run/ambideploy
+    healthcheck:
+      test: ["CMD", "ambideploy", "healthcheck", "worker"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits: { memory: 128M, cpus: "1.0" }
+
+  core:
+    <<: *hardening
+    image: *image
+    command: ["serve", "core"]
+    user: "10001:10001"
+    # Host network: the dashboard binds 127.0.0.1:8000 exactly like a native
+    # install, and health checks reach application container IPs without
+    # joining application networks.
+    network_mode: host
+    depends_on:
+      init: { condition: service_completed_successfully }
+      worker: { condition: service_started }
+    volumes:
+      - core-data:/opt/ambideploy/data
+      - core-secrets:/opt/ambideploy/secrets:ro
+      - backups:/opt/ambideploy/backups
+      - run:/run/ambideploy
+    healthcheck:
+      test: ["CMD", "ambideploy", "healthcheck", "core"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits: { memory: 256M, cpus: "1.0" }
+
+  proxy:
+    <<: *hardening
+    image: *image
+    container_name: ambideploy-proxy
+    command: ["serve", "proxy"]
+    user: "10001:10001"
+    networks: [ingress]
+    ports:
+      - "${AMBIDEPLOY_HTTP_PORT:-80}:80"
+      - "${AMBIDEPLOY_HTTPS_PORT:-443}:443"
+    depends_on:
+      init: { condition: service_completed_successfully }
+    volumes:
+      - proxy-secrets:/opt/ambideploy/secrets:ro
+      - proxy-state:/opt/ambideploy/proxy
+      - run:/run/ambideploy
+    healthcheck:
+      test: ["CMD", "ambideploy", "healthcheck", "proxy"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits: { memory: 256M, cpus: "2.0" }
+
+networks:
+  ingress:
+    name: ambideploy-ingress
+
+volumes:
+  core-data:
+  core-secrets:
+  worker-secrets:
+  proxy-secrets:
+  proxy-state:
+  backups:
+  run:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "mode=2770,uid=10001,gid=10001"

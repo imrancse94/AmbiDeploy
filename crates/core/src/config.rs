@@ -58,6 +58,12 @@ pub struct WorkerConfig {
     /// host loopback port published by Docker (macOS dev, restricted hosts).
     #[serde(default)]
     pub upstream_mode: UpstreamMode,
+    /// Containers (by name) that must reach application upstreams, such as the
+    /// `ambideploy-proxy` container in a Docker Compose installation. The
+    /// worker connects them to every AmbiDeploy project network. Empty for
+    /// native installations, where the proxy runs on the host.
+    #[serde(default)]
+    pub ingress_containers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -174,6 +180,7 @@ impl Default for WorkerConfig {
             socket: default_worker_socket(),
             docker_socket: default_docker_socket(),
             upstream_mode: UpstreamMode::default(),
+            ingress_containers: Vec::new(),
         }
     }
 }
@@ -217,11 +224,35 @@ impl Config {
             .map(Path::to_path_buf)
             .or_else(|| std::env::var_os(CONFIG_ENV).map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
-        match std::fs::read_to_string(&path) {
-            Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {e}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(format!("{}: {e}", path.display())),
+        let mut cfg: Self = match std::fs::read_to_string(&path) {
+            Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {e}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        cfg.apply_env(|k| std::env::var(k).ok())?;
+        Ok(cfg)
+    }
+
+    /// Environment overrides for container deployments, where mounting a
+    /// config file into a read-only container is awkward. Only settings that
+    /// differ between the Docker and native layouts are overridable.
+    pub fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+        if let Some(v) = get("AMBIDEPLOY_WORKER_INGRESS_CONTAINERS") {
+            self.worker.ingress_containers = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            for c in &self.worker.ingress_containers {
+                crate::model::validate_resource_name(c)
+                    .map_err(|e| format!("AMBIDEPLOY_WORKER_INGRESS_CONTAINERS: {e}"))?;
+            }
         }
+        if let Some(v) = get("AMBIDEPLOY_PUBLIC_URL") {
+            self.core.public_url = Some(v);
+        }
+        Ok(())
     }
 
     pub fn to_toml(&self) -> String {
@@ -278,6 +309,21 @@ mod tests {
             PathBuf::from("/opt/ambideploy/data/ambideploy.db")
         );
         assert!(c.core.listen.ip().is_loopback());
+    }
+
+    #[test]
+    fn env_overrides() {
+        let env = |k: &str| match k {
+            "AMBIDEPLOY_WORKER_INGRESS_CONTAINERS" => Some("ambideploy-proxy, other".to_string()),
+            _ => None,
+        };
+        let mut c = Config::default();
+        c.apply_env(env).unwrap();
+        assert_eq!(c.worker.ingress_containers, ["ambideploy-proxy", "other"]);
+        let mut c = Config::default();
+        let bad =
+            |k: &str| (k == "AMBIDEPLOY_WORKER_INGRESS_CONTAINERS").then(|| "x;rm".to_string());
+        assert!(c.apply_env(bad).is_err());
     }
 
     #[test]

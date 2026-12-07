@@ -71,6 +71,16 @@ fn write_cache(file: &std::path::Path, snap: &RouteSnapshot) {
 pub async fn run(cfg: SyncConfig, state: Arc<ProxyState>) {
     load_cache(&state, &cfg.cache_file);
     let mut backoff = Duration::from_millis(500);
+    // Warn on the first failure and then at most once a minute, so a broken
+    // control-plane link is visible without flooding the log.
+    let mut last_warn: Option<std::time::Instant> = None;
+    let mut warn_due = move || {
+        let due = last_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        if due {
+            last_warn = Some(std::time::Instant::now());
+        }
+        due
+    };
     loop {
         let after = state.table.version();
         let path = format!("/internal/v1/routes?after={after}&wait=25");
@@ -103,12 +113,16 @@ pub async fn run(cfg: SyncConfig, state: Arc<ProxyState>) {
                 backoff = Duration::from_millis(500);
             }
             Ok(r) => {
-                tracing::warn!(status = r.status, "route sync rejected by control plane");
+                if warn_due() {
+                    tracing::warn!(status = r.status, "route sync rejected by control plane");
+                }
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(30));
             }
             Err(e) => {
-                tracing::debug!(error = %e, "control plane unreachable; serving last known good routes");
+                if warn_due() {
+                    tracing::warn!(socket = %cfg.socket.display(), error = %e, "control plane unreachable; serving last known good routes");
+                }
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(30));
             }

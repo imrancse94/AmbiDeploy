@@ -37,7 +37,9 @@ pub fn worker(cfg: Config) -> Result<(), String> {
         })?
         .negotiate()
         .await
-        .map_err(|e| format!("Docker API negotiation failed: {e}"))?;
+        .map_err(|e| format!("Docker API negotiation failed: {e}"))?
+        .with_ingress(cfg.worker.ingress_containers.clone());
+        tokio::spawn(docker.clone().watch_ingress());
         let state = ambideploy_worker::WorkerState {
             docker,
             token: std::sync::Arc::new(token),

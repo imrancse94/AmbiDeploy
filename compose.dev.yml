@@ -1,0 +1,30 @@
+# Development override: build the image from this checkout and use
+# unprivileged host ports.
+#
+#   docker compose -f compose.yml -f compose.dev.yml up -d --build
+#   docker compose exec core ambideploy setup-token
+#
+# Proxy: http://127.0.0.1:8080   Dashboard: http://127.0.0.1:8000
+
+x-build: &build
+  build:
+    context: .
+    args: { VERSION: dev }
+  image: ambideploy:dev
+
+services:
+  init: *build
+  worker:
+    <<: *build
+    environment:
+      AMBIDEPLOY_WORKER_INGRESS_CONTAINERS: ambideploy-proxy
+      AMBIDEPLOY_LOG: debug,pingora=info,hyper=info,bollard=info
+  core:
+    <<: *build
+    environment:
+      AMBIDEPLOY_LOG: debug,sqlx=warn,hyper=info
+  proxy:
+    <<: *build
+    ports: !override
+      - "127.0.0.1:8080:80"
+      - "127.0.0.1:8443:443"

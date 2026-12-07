@@ -6,13 +6,13 @@ use std::collections::HashMap;
 use bollard::Docker;
 use bollard::auth::DockerCredentials;
 use bollard::models::{
-    ContainerCreateBody, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkCreateRequest,
-    NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
+    ContainerCreateBody, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkConnectRequest,
+    NetworkCreateRequest, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{
-    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions,
-    ListContainersOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
-    StopContainerOptionsBuilder,
+    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, EventsOptions,
+    InspectContainerOptions, ListContainersOptionsBuilder, ListNetworksOptions, LogsOptionsBuilder,
+    RemoveContainerOptionsBuilder, StopContainerOptionsBuilder,
 };
 use futures_util::StreamExt;
 
@@ -61,6 +61,7 @@ pub type OpResult<T> = Result<T, WorkerOpError>;
 pub struct DockerOps {
     docker: Docker,
     upstream_mode: UpstreamMode,
+    ingress: std::sync::Arc<Vec<String>>,
 }
 
 fn split_image(image: &str) -> (String, Option<String>) {
@@ -85,7 +86,110 @@ impl DockerOps {
         Ok(Self {
             docker,
             upstream_mode,
+            ingress: std::sync::Arc::new(Vec::new()),
         })
+    }
+
+    /// Containers to attach to every project network (see
+    /// `WorkerConfig::ingress_containers`).
+    pub fn with_ingress(mut self, containers: Vec<String>) -> Self {
+        self.ingress = std::sync::Arc::new(containers);
+        self
+    }
+
+    /// Connect every ingress container to `network`. Already-connected is
+    /// success; a missing ingress container is an error because routes to
+    /// this network would be unreachable.
+    async fn attach_ingress(&self, network: &str) -> OpResult<()> {
+        for c in self.ingress.iter() {
+            let r = self
+                .docker
+                .connect_network(
+                    network,
+                    NetworkConnectRequest {
+                        container: c.clone(),
+                        endpoint_config: None,
+                    },
+                )
+                .await;
+            match r {
+                Ok(()) => tracing::info!(container = %c, network, "ingress attached"),
+                Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code,
+                    message,
+                }) if status_code == 403
+                    || status_code == 409
+                    || message.contains("already exists") => {}
+                Err(e) => {
+                    return Err(WorkerOpError::Docker(format!(
+                        "cannot attach ingress container {c} to {network}: {e}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Attach the ingress containers to all AmbiDeploy project networks.
+    pub async fn reconcile_ingress(&self) -> OpResult<usize> {
+        if self.ingress.is_empty() {
+            return Ok(0);
+        }
+        let opts = ListNetworksOptions {
+            filters: Some(HashMap::from([(
+                "label".to_string(),
+                vec![format!("{OWNER_LABEL}=true")],
+            )])),
+        };
+        let nets = self.docker.list_networks(Some(opts)).await?;
+        let mut n = 0;
+        for net in nets {
+            if let Some(name) = net.name {
+                self.attach_ingress(&name).await?;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Re-attach ingress containers whenever one of them (re)starts, e.g.
+    /// after `docker compose up -d` recreated the proxy. Event-driven: no
+    /// polling. Reconnects to the event stream with backoff.
+    pub async fn watch_ingress(self) {
+        if self.ingress.is_empty() {
+            return;
+        }
+        let mut backoff = std::time::Duration::from_secs(1);
+        loop {
+            if let Err(e) = self.reconcile_ingress().await {
+                tracing::warn!(error = %e, "ingress reconciliation failed");
+            }
+            let opts = EventsOptions {
+                filters: Some(HashMap::from([
+                    ("type".to_string(), vec!["container".to_string()]),
+                    ("event".to_string(), vec!["start".to_string()]),
+                    ("container".to_string(), self.ingress.to_vec()),
+                ])),
+                ..Default::default()
+            };
+            let mut events = self.docker.events(Some(opts));
+            while let Some(ev) = events.next().await {
+                match ev {
+                    Ok(_) => {
+                        backoff = std::time::Duration::from_secs(1);
+                        if let Err(e) = self.reconcile_ingress().await {
+                            tracing::warn!(error = %e, "ingress reconciliation failed");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "docker event stream error");
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
+        }
     }
 
     /// Negotiate the API version with the daemon.
@@ -236,6 +340,7 @@ impl DockerOps {
         let name = req.container_name();
         let network = req.network_name();
         self.ensure_network(&network, &req.project_id).await?;
+        self.attach_ingress(&network).await?;
 
         if let Ok(existing) = self.inspect_managed(&name).await {
             tracing::info!(container = %name, "replacing existing container from earlier attempt");
