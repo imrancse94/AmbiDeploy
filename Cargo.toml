@@ -1,0 +1,76 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/database",
+    "crates/security",
+    "crates/proxy",
+    "crates/worker",
+    "crates/dashboard",
+    "crates/api",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/ambideploy/ambideploy"
+
+[workspace.dependencies]
+# internal
+ambideploy-core = { path = "crates/core" }
+ambideploy-database = { path = "crates/database" }
+ambideploy-security = { path = "crates/security" }
+ambideploy-proxy = { path = "crates/proxy" }
+ambideploy-worker = { path = "crates/worker" }
+ambideploy-dashboard = { path = "crates/dashboard" }
+ambideploy-api = { path = "crates/api" }
+
+# runtime / web
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "fs", "signal", "sync", "time", "io-util", "process"] }
+axum = { version = "0.8.9", features = ["macros"] }
+tower = { version = "0.5", features = ["util", "limit", "timeout"] }
+tower-http = { version = "0.7", features = ["trace", "limit", "set-header", "compression-gzip"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1"] }
+http-body-util = "0.1"
+pingora = { version = "=0.9.1", default-features = false, features = ["rustls", "proxy", "lb"] }
+async-trait = "0.1"
+leptos = { version = "=0.8.23", features = ["ssr"] }
+
+# data
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "migrate", "macros", "derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+arc-swap = "1.9"
+bollard = "0.22.0"
+futures-util = "0.3"
+
+# security
+argon2 = { version = "0.5", features = ["std"] }
+aes-gcm = "0.10"
+rand = "0.8"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+base64 = "0.22"
+subtle = "2"
+
+# misc
+clap = { version = "4.6", features = ["derive", "env"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+idna = "1.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
+toml = "0.9"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3

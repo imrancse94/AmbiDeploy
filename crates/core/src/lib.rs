@@ -1,0 +1,12 @@
+//! AmbiDeploy core: domain model, validation and the routing table shared by
+//! the control plane, the privileged worker and the Pingora proxy.
+
+pub mod config;
+pub mod domain;
+pub mod error;
+pub mod model;
+pub mod routing;
+
+pub use error::CoreError;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

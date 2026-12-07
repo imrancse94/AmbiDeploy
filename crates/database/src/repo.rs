@@ -1,0 +1,1002 @@
+//! Repository functions. All queries use bound parameters (prepared
+//! statements); no SQL is ever assembled from user input.
+
+use ambideploy_core::model::DeploymentStatus;
+use ambideploy_core::routing::{LbPolicy, RouteConfig, RouteSnapshot, UpstreamConfig};
+
+use crate::{
+    Application, AuditLog, Db, DbError, Deployment, DeploymentContainer, DeploymentJob, DeploymentLog, Domain,
+    EnvVarRow, Project, Result, Session, User, new_id, now,
+};
+
+// ---------------------------------------------------------------- settings
+
+impl Db {
+    pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- users & auth
+
+impl Db {
+    pub async fn count_users(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&self.pool).await?)
+    }
+
+    pub async fn create_user(&self, username: &str, password_hash: &str, role: &str) -> Result<User> {
+        let id = new_id();
+        let t = now();
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(username)
+        .bind(password_hash)
+        .bind(role)
+        .bind(t)
+        .bind(t)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DbError::from_write(e, "user"))?;
+        self.get_user(&id).await?.ok_or(DbError::NotFound)
+    }
+
+    /// Create the very first owner account, only if no user exists, and
+    /// consume the setup token in the same transaction.
+    pub async fn create_initial_owner(&self, setup_token_hash: &str, username: &str, password_hash: &str) -> Result<User> {
+        let mut tx = self.pool.begin().await?;
+        let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&mut *tx).await?;
+        if users > 0 {
+            return Err(DbError::Conflict("setup already completed".into()));
+        }
+        let t = now();
+        let consumed = sqlx::query(
+            "UPDATE setup_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+        )
+        .bind(t)
+        .bind(setup_token_hash)
+        .bind(t)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if consumed != 1 {
+            return Err(DbError::Conflict("setup token is invalid or expired".into()));
+        }
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, 'owner', ?, ?)",
+        )
+        .bind(&id)
+        .bind(username)
+        .bind(password_hash)
+        .bind(t)
+        .bind(t)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| DbError::from_write(e, "user"))?;
+        tx.commit().await?;
+        self.get_user(&id).await?.ok_or(DbError::NotFound)
+    }
+
+    pub async fn get_user(&self, id: &str) -> Result<Option<User>> {
+        Ok(sqlx::query_as("SELECT * FROM users WHERE id = ?").bind(id).fetch_optional(&self.pool).await?)
+    }
+
+    pub async fn get_user_by_username(&self, username: &str) -> Result<Option<User>> {
+        Ok(sqlx::query_as("SELECT * FROM users WHERE username = ?")
+            .bind(username)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn list_users(&self) -> Result<Vec<User>> {
+        Ok(sqlx::query_as("SELECT * FROM users ORDER BY created_at").fetch_all(&self.pool).await?)
+    }
+
+    /// Replace any previous setup tokens with a new one.
+    pub async fn create_setup_token(&self, token_hash: &str, ttl_secs: i64) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM setup_tokens").execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO setup_tokens (token_hash, expires_at) VALUES (?, ?)")
+            .bind(token_hash)
+            .bind(now() + ttl_secs)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn setup_token_valid(&self, token_hash: &str) -> Result<bool> {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM setup_tokens WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+        )
+        .bind(token_hash)
+        .bind(now())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(n == 1)
+    }
+
+    pub async fn create_session(
+        &self,
+        id_hash: &str,
+        user_id: &str,
+        csrf: &str,
+        ttl_secs: i64,
+        ip: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> Result<()> {
+        let t = now();
+        sqlx::query(
+            "INSERT INTO sessions (id_hash, user_id, csrf_token, created_at, expires_at, last_seen_at, ip, user_agent)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id_hash)
+        .bind(user_id)
+        .bind(csrf)
+        .bind(t)
+        .bind(t + ttl_secs)
+        .bind(t)
+        .bind(ip)
+        .bind(user_agent.map(|u| u.chars().take(256).collect::<String>()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Valid (non-expired) session plus its enabled user.
+    pub async fn get_session(&self, id_hash: &str) -> Result<Option<(Session, User)>> {
+        let s: Option<Session> = sqlx::query_as(
+            "SELECT id_hash, user_id, csrf_token, created_at, expires_at, last_seen_at
+             FROM sessions WHERE id_hash = ? AND expires_at > ?",
+        )
+        .bind(id_hash)
+        .bind(now())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(s) = s else { return Ok(None) };
+        match self.get_user(&s.user_id).await? {
+            Some(u) if !u.disabled => {
+                // Throttle last_seen writes to once a minute.
+                if now() - s.last_seen_at > 60 {
+                    sqlx::query("UPDATE sessions SET last_seen_at = ? WHERE id_hash = ?")
+                        .bind(now())
+                        .bind(id_hash)
+                        .execute(&self.pool)
+                        .await?;
+                }
+                Ok(Some((s, u)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub async fn delete_session(&self, id_hash: &str) -> Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE id_hash = ?").bind(id_hash).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn purge_expired(&self) -> Result<()> {
+        let t = now();
+        sqlx::query("DELETE FROM sessions WHERE expires_at <= ?").bind(t).execute(&self.pool).await?;
+        sqlx::query("DELETE FROM login_attempts WHERE at < ?").bind(t - 3600).execute(&self.pool).await?;
+        sqlx::query("DELETE FROM setup_tokens WHERE expires_at <= ? AND used_at IS NULL")
+            .bind(t)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn record_login_failure(&self, key: &str) -> Result<()> {
+        sqlx::query("INSERT INTO login_attempts (key, at) VALUES (?, ?)")
+            .bind(key)
+            .bind(now())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn recent_login_failures(&self, key: &str, window_secs: i64) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT COUNT(*) FROM login_attempts WHERE key = ? AND at > ?")
+            .bind(key)
+            .bind(now() - window_secs)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    pub async fn clear_login_failures(&self, key: &str) -> Result<()> {
+        sqlx::query("DELETE FROM login_attempts WHERE key = ?").bind(key).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn create_api_token(&self, user_id: &str, name: &str, token_hash: &str, expires_at: Option<i64>) -> Result<String> {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO api_tokens (id, user_id, name, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(user_id)
+        .bind(name)
+        .bind(token_hash)
+        .bind(now())
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn user_for_api_token(&self, token_hash: &str) -> Result<Option<User>> {
+        let uid: Option<String> = sqlx::query_scalar(
+            "SELECT user_id FROM api_tokens WHERE token_hash = ? AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .bind(token_hash)
+        .bind(now())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(uid) = uid else { return Ok(None) };
+        sqlx::query("UPDATE api_tokens SET last_used_at = ? WHERE token_hash = ?")
+            .bind(now())
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(self.get_user(&uid).await?.filter(|u| !u.disabled))
+    }
+}
+
+// ---------------------------------------------------------------- projects & apps
+
+#[derive(Debug, Clone)]
+pub struct NewApplication {
+    pub project_id: String,
+    pub name: String,
+    pub image: String,
+    pub registry_id: Option<String>,
+    pub internal_port: i64,
+    pub replicas: i64,
+    pub cpu_limit_millis: Option<i64>,
+    pub memory_limit_mb: Option<i64>,
+    pub health_check_path: Option<String>,
+    pub restart_policy: String,
+}
+
+impl Db {
+    pub async fn create_project(&self, name: &str, description: &str) -> Result<Project> {
+        let id = new_id();
+        sqlx::query("INSERT INTO projects (id, name, description, created_at) VALUES (?, ?, ?, ?)")
+            .bind(&id)
+            .bind(name)
+            .bind(description)
+            .bind(now())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| DbError::from_write(e, "project"))?;
+        self.get_project(&id).await?.ok_or(DbError::NotFound)
+    }
+
+    pub async fn get_project(&self, id: &str) -> Result<Option<Project>> {
+        Ok(sqlx::query_as("SELECT * FROM projects WHERE id = ?").bind(id).fetch_optional(&self.pool).await?)
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<Project>> {
+        Ok(sqlx::query_as("SELECT * FROM projects ORDER BY name").fetch_all(&self.pool).await?)
+    }
+
+    pub async fn delete_project(&self, id: &str) -> Result<()> {
+        let apps: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM applications WHERE project_id = ?")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?;
+        if apps > 0 {
+            return Err(DbError::Conflict("project still has applications".into()));
+        }
+        let n = sqlx::query("DELETE FROM projects WHERE id = ?").bind(id).execute(&self.pool).await?.rows_affected();
+        if n == 0 { Err(DbError::NotFound) } else { Ok(()) }
+    }
+
+    pub async fn create_application(&self, a: &NewApplication) -> Result<Application> {
+        let id = new_id();
+        let t = now();
+        sqlx::query(
+            "INSERT INTO applications (id, project_id, name, source_type, image, registry_id, internal_port, replicas,
+                cpu_limit_millis, memory_limit_mb, health_check_path, restart_policy, created_at, updated_at)
+             VALUES (?, ?, ?, 'image', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&a.project_id)
+        .bind(&a.name)
+        .bind(&a.image)
+        .bind(&a.registry_id)
+        .bind(a.internal_port)
+        .bind(a.replicas)
+        .bind(a.cpu_limit_millis)
+        .bind(a.memory_limit_mb)
+        .bind(&a.health_check_path)
+        .bind(&a.restart_policy)
+        .bind(t)
+        .bind(t)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DbError::from_write(e, "application"))?;
+        self.get_application(&id).await?.ok_or(DbError::NotFound)
+    }
+
+    pub async fn update_application(&self, id: &str, a: &NewApplication) -> Result<Application> {
+        let n = sqlx::query(
+            "UPDATE applications SET image = ?, registry_id = ?, internal_port = ?, replicas = ?, cpu_limit_millis = ?,
+                memory_limit_mb = ?, health_check_path = ?, restart_policy = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&a.image)
+        .bind(&a.registry_id)
+        .bind(a.internal_port)
+        .bind(a.replicas)
+        .bind(a.cpu_limit_millis)
+        .bind(a.memory_limit_mb)
+        .bind(&a.health_check_path)
+        .bind(&a.restart_policy)
+        .bind(now())
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DbError::from_write(e, "application"))?
+        .rows_affected();
+        if n == 0 {
+            return Err(DbError::NotFound);
+        }
+        self.get_application(id).await?.ok_or(DbError::NotFound)
+    }
+
+    pub async fn get_application(&self, id: &str) -> Result<Option<Application>> {
+        Ok(sqlx::query_as("SELECT * FROM applications WHERE id = ?").bind(id).fetch_optional(&self.pool).await?)
+    }
+
+    pub async fn list_applications(&self, project_id: Option<&str>) -> Result<Vec<Application>> {
+        Ok(match project_id {
+            Some(p) => {
+                sqlx::query_as("SELECT * FROM applications WHERE project_id = ? ORDER BY name")
+                    .bind(p)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            None => sqlx::query_as("SELECT * FROM applications ORDER BY name").fetch_all(&self.pool).await?,
+        })
+    }
+
+    pub async fn delete_application(&self, id: &str) -> Result<()> {
+        let n = sqlx::query("DELETE FROM applications WHERE id = ?").bind(id).execute(&self.pool).await?.rows_affected();
+        if n == 0 { Err(DbError::NotFound) } else { Ok(()) }
+    }
+
+    pub async fn set_current_deployment(&self, app_id: &str, deployment_id: Option<&str>) -> Result<()> {
+        sqlx::query("UPDATE applications SET current_deployment_id = ?, updated_at = ? WHERE id = ?")
+            .bind(deployment_id)
+            .bind(now())
+            .bind(app_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // ---- env vars (values already encrypted by caller)
+
+    pub async fn set_env_var(&self, app_id: &str, key: &str, value_enc: &str, is_secret: bool) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO env_vars (app_id, key, value_enc, is_secret, updated_at) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(app_id, key) DO UPDATE SET value_enc = excluded.value_enc, is_secret = excluded.is_secret,
+                updated_at = excluded.updated_at",
+        )
+        .bind(app_id)
+        .bind(key)
+        .bind(value_enc)
+        .bind(is_secret)
+        .bind(now())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DbError::from_write(e, "env var"))?;
+        Ok(())
+    }
+
+    pub async fn delete_env_var(&self, app_id: &str, key: &str) -> Result<()> {
+        sqlx::query("DELETE FROM env_vars WHERE app_id = ? AND key = ?")
+            .bind(app_id)
+            .bind(key)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_env_vars(&self, app_id: &str) -> Result<Vec<EnvVarRow>> {
+        Ok(sqlx::query_as("SELECT * FROM env_vars WHERE app_id = ? ORDER BY key")
+            .bind(app_id)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+}
+
+// ---------------------------------------------------------------- deployments & jobs
+
+impl Db {
+    /// Create a QUEUED deployment and its job atomically. Returns the
+    /// existing active deployment instead if one is already queued/running
+    /// for the app (idempotent "deploy" button).
+    pub async fn enqueue_deployment(
+        &self,
+        app_id: &str,
+        image: &str,
+        trigger: &str,
+        rollback_of: Option<&str>,
+        created_by: Option<&str>,
+    ) -> Result<Deployment> {
+        let mut tx = self.pool.begin().await?;
+        let t = now();
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO deployments (id, app_id, status, image, trigger, rollback_of, created_by, created_at)
+             VALUES (?, ?, 'QUEUED', ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(app_id)
+        .bind(image)
+        .bind(trigger)
+        .bind(rollback_of)
+        .bind(created_by)
+        .bind(t)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| DbError::from_write(e, "deployment"))?;
+        sqlx::query(
+            "INSERT INTO deployment_jobs (id, deployment_id, app_id, state, run_after) VALUES (?, ?, ?, 'pending', ?)",
+        )
+        .bind(new_id())
+        .bind(&id)
+        .bind(app_id)
+        .bind(t)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.get_deployment(&id).await?.ok_or(DbError::NotFound)
+    }
+
+    pub async fn get_deployment(&self, id: &str) -> Result<Option<Deployment>> {
+        Ok(sqlx::query_as("SELECT * FROM deployments WHERE id = ?").bind(id).fetch_optional(&self.pool).await?)
+    }
+
+    pub async fn list_deployments(&self, app_id: Option<&str>, limit: i64) -> Result<Vec<Deployment>> {
+        Ok(match app_id {
+            Some(a) => {
+                sqlx::query_as("SELECT * FROM deployments WHERE app_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
+                    .bind(a)
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            None => {
+                sqlx::query_as("SELECT * FROM deployments ORDER BY created_at DESC, rowid DESC LIMIT ?")
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+        })
+    }
+
+    /// Transition a deployment, enforcing the state machine. Returns an
+    /// error (and changes nothing) for an invalid transition.
+    pub async fn transition_deployment(&self, id: &str, next: DeploymentStatus, error: Option<&str>) -> Result<()> {
+        let current: String = sqlx::query_scalar("SELECT status FROM deployments WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(DbError::NotFound)?;
+        let cur = DeploymentStatus::parse(&current)
+            .ok_or_else(|| DbError::Conflict(format!("unknown stored status {current}")))?;
+        if cur == next {
+            return Ok(());
+        }
+        if !cur.can_transition_to(next) {
+            return Err(DbError::Conflict(format!("invalid transition {cur} -> {next}")));
+        }
+        let t = now();
+        let n = sqlx::query(
+            "UPDATE deployments SET status = ?, error = COALESCE(?, error),
+                started_at = COALESCE(started_at, CASE WHEN ? != 'QUEUED' THEN ? END),
+                finished_at = CASE WHEN ? THEN ? ELSE finished_at END
+             WHERE id = ? AND status = ?",
+        )
+        .bind(next.as_str())
+        .bind(error)
+        .bind(next.as_str())
+        .bind(t)
+        .bind(next.is_terminal())
+        .bind(t)
+        .bind(id)
+        .bind(&current)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if n == 0 {
+            return Err(DbError::Conflict("deployment changed concurrently".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn set_deployment_digest(&self, id: &str, digest: &str) -> Result<()> {
+        sqlx::query("UPDATE deployments SET image_digest = ? WHERE id = ?")
+            .bind(digest)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn append_deployment_log(&self, deployment_id: &str, line: &str) -> Result<i64> {
+        let line: String = line.chars().take(4096).collect();
+        let id = sqlx::query("INSERT INTO deployment_logs (deployment_id, at, line) VALUES (?, ?, ?)")
+            .bind(deployment_id)
+            .bind(now())
+            .bind(line)
+            .execute(&self.pool)
+            .await?
+            .last_insert_rowid();
+        Ok(id)
+    }
+
+    pub async fn deployment_logs_after(&self, deployment_id: &str, after_id: i64, limit: i64) -> Result<Vec<DeploymentLog>> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM deployment_logs WHERE deployment_id = ? AND id > ? ORDER BY id LIMIT ?",
+        )
+        .bind(deployment_id)
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Atomically claim the next runnable job. A job is not claimable while
+    /// another job for the same application is running (per-app lock).
+    pub async fn claim_next_job(&self) -> Result<Option<DeploymentJob>> {
+        let t = now();
+        Ok(sqlx::query_as(
+            "UPDATE deployment_jobs SET state = 'running', locked_at = ?, attempts = attempts + 1
+             WHERE id = (
+                SELECT j.id FROM deployment_jobs j
+                WHERE j.state = 'pending' AND j.run_after <= ?
+                  AND NOT EXISTS (SELECT 1 FROM deployment_jobs r WHERE r.app_id = j.app_id AND r.state = 'running')
+                ORDER BY j.run_after, j.rowid LIMIT 1)
+             RETURNING id, deployment_id, app_id, state, attempts, run_after, locked_at, cancel_requested",
+        )
+        .bind(t)
+        .bind(t)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn finish_job(&self, job_id: &str) -> Result<()> {
+        sqlx::query("UPDATE deployment_jobs SET state = 'done', locked_at = NULL WHERE id = ?")
+            .bind(job_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Put a job back in the queue after `delay_secs` (exponential backoff is
+    /// computed by the caller from `attempts`).
+    pub async fn retry_job(&self, job_id: &str, delay_secs: i64) -> Result<()> {
+        sqlx::query("UPDATE deployment_jobs SET state = 'pending', locked_at = NULL, run_after = ? WHERE id = ?")
+            .bind(now() + delay_secs)
+            .bind(job_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn request_cancel(&self, deployment_id: &str) -> Result<bool> {
+        let n = sqlx::query(
+            "UPDATE deployment_jobs SET cancel_requested = 1 WHERE deployment_id = ? AND state != 'done'",
+        )
+        .bind(deployment_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
+    pub async fn cancel_requested(&self, deployment_id: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar::<_, bool>("SELECT cancel_requested FROM deployment_jobs WHERE deployment_id = ?")
+            .bind(deployment_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .unwrap_or(false))
+    }
+
+    /// Jobs that were `running` when the process died. Returned so the engine
+    /// can fail them and clean up their containers.
+    pub async fn take_interrupted_jobs(&self) -> Result<Vec<DeploymentJob>> {
+        let jobs: Vec<DeploymentJob> = sqlx::query_as("SELECT * FROM deployment_jobs WHERE state = 'running'")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(jobs)
+    }
+
+    // ---- containers
+
+    pub async fn upsert_container(&self, c: &DeploymentContainer) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO deployment_containers (deployment_id, container_id, container_name, replica, upstream_host, upstream_port, state)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(deployment_id, replica) DO UPDATE SET container_id = excluded.container_id,
+                container_name = excluded.container_name, upstream_host = excluded.upstream_host,
+                upstream_port = excluded.upstream_port, state = excluded.state",
+        )
+        .bind(&c.deployment_id)
+        .bind(&c.container_id)
+        .bind(&c.container_name)
+        .bind(c.replica)
+        .bind(&c.upstream_host)
+        .bind(c.upstream_port)
+        .bind(&c.state)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_containers(&self, deployment_id: &str) -> Result<Vec<DeploymentContainer>> {
+        Ok(sqlx::query_as("SELECT * FROM deployment_containers WHERE deployment_id = ? ORDER BY replica")
+            .bind(deployment_id)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn set_containers_state(&self, deployment_id: &str, state: &str) -> Result<()> {
+        sqlx::query("UPDATE deployment_containers SET state = ? WHERE deployment_id = ?")
+            .bind(state)
+            .bind(deployment_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Containers of an app that belong to deployments other than `keep` and
+    /// are not yet removed: candidates for cleanup.
+    pub async fn stale_containers(&self, app_id: &str, keep: &str) -> Result<Vec<DeploymentContainer>> {
+        Ok(sqlx::query_as(
+            "SELECT c.* FROM deployment_containers c JOIN deployments d ON d.id = c.deployment_id
+             WHERE d.app_id = ? AND c.deployment_id != ? AND c.state != 'removed'",
+        )
+        .bind(app_id)
+        .bind(keep)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+}
+
+// ---------------------------------------------------------------- domains & routes
+
+#[derive(Debug, Clone)]
+pub struct NewDomain {
+    pub app_id: String,
+    pub domain: String,
+    pub path_prefix: String,
+    pub ssl_enabled: bool,
+    pub redirect_https: bool,
+    pub websocket_enabled: bool,
+}
+
+impl Db {
+    pub async fn add_domain(&self, d: &NewDomain) -> Result<Domain> {
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO domains (id, app_id, domain, path_prefix, ssl_enabled, redirect_https, websocket_enabled, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&d.app_id)
+        .bind(&d.domain)
+        .bind(&d.path_prefix)
+        .bind(d.ssl_enabled)
+        .bind(d.redirect_https)
+        .bind(d.websocket_enabled)
+        .bind(now())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DbError::from_write(e, "domain"))?;
+        Ok(sqlx::query_as("SELECT * FROM domains WHERE id = ?").bind(&id).fetch_one(&self.pool).await?)
+    }
+
+    pub async fn list_domains(&self, app_id: Option<&str>) -> Result<Vec<Domain>> {
+        Ok(match app_id {
+            Some(a) => {
+                sqlx::query_as("SELECT * FROM domains WHERE app_id = ? ORDER BY domain, path_prefix")
+                    .bind(a)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
+            None => sqlx::query_as("SELECT * FROM domains ORDER BY domain, path_prefix").fetch_all(&self.pool).await?,
+        })
+    }
+
+    pub async fn get_domain(&self, id: &str) -> Result<Option<Domain>> {
+        Ok(sqlx::query_as("SELECT * FROM domains WHERE id = ?").bind(id).fetch_optional(&self.pool).await?)
+    }
+
+    pub async fn delete_domain(&self, id: &str) -> Result<()> {
+        let n = sqlx::query("DELETE FROM domains WHERE id = ?").bind(id).execute(&self.pool).await?.rows_affected();
+        if n == 0 { Err(DbError::NotFound) } else { Ok(()) }
+    }
+
+    /// Derive the desired route set from domains and the running containers
+    /// of each application's current deployment.
+    pub async fn desired_routes(&self) -> Result<Vec<RouteConfig>> {
+        let domains = self.list_domains(None).await?;
+        let mut routes = Vec::with_capacity(domains.len());
+        for d in domains {
+            let Some(app) = self.get_application(&d.app_id).await? else { continue };
+            let mut upstreams = Vec::new();
+            if let Some(dep) = &app.current_deployment_id {
+                for c in self.list_containers(dep).await? {
+                    if c.state == "running"
+                        && let (Some(h), Some(p)) = (c.upstream_host, c.upstream_port)
+                    {
+                        upstreams.push(UpstreamConfig { host: h, port: p as u16, weight: 100 });
+                    }
+                }
+            }
+            routes.push(RouteConfig {
+                id: d.id,
+                domain: d.domain,
+                path_prefix: d.path_prefix,
+                application_id: Some(app.id),
+                upstreams,
+                lb_policy: LbPolicy::RoundRobin,
+                ssl_enabled: d.ssl_enabled,
+                redirect_https: d.redirect_https,
+                websocket_enabled: d.websocket_enabled,
+                health_check_path: app.health_check_path,
+                priority: d.priority as i32,
+                enabled: d.enabled,
+                maintenance: d.maintenance,
+                max_body_bytes: d.max_body_bytes.map(|b| b as u64),
+            });
+        }
+        Ok(routes)
+    }
+
+    pub async fn latest_route_snapshot(&self) -> Result<Option<RouteSnapshot>> {
+        let row: Option<String> =
+            sqlx::query_scalar("SELECT snapshot FROM route_versions ORDER BY version DESC LIMIT 1")
+                .fetch_optional(&self.pool)
+                .await?;
+        row.map(|s| serde_json::from_str(&s).map_err(DbError::from)).transpose()
+    }
+
+    /// Persist `routes` as a new version if they differ from the latest.
+    /// Keeps the last 50 versions. Returns the active snapshot.
+    pub async fn store_route_snapshot(&self, routes: Vec<RouteConfig>) -> Result<RouteSnapshot> {
+        let mut tx = self.pool.begin().await?;
+        let latest: Option<(i64, String)> =
+            sqlx::query_as("SELECT version, snapshot FROM route_versions ORDER BY version DESC LIMIT 1")
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some((_, s)) = &latest {
+            let prev: RouteSnapshot = serde_json::from_str(s)?;
+            if prev.routes == routes {
+                return Ok(prev);
+            }
+        }
+        let version = latest.map(|(v, _)| v + 1).unwrap_or(1);
+        let snap = RouteSnapshot { version: version as u64, routes };
+        sqlx::query("INSERT INTO route_versions (version, snapshot, created_at) VALUES (?, ?, ?)")
+            .bind(version)
+            .bind(serde_json::to_string(&snap)?)
+            .bind(now())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM route_versions WHERE version <= ?")
+            .bind(version - 50)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(snap)
+    }
+}
+
+// ---------------------------------------------------------------- audit
+
+impl Db {
+    pub async fn audit(
+        &self,
+        user_id: Option<&str>,
+        action: &str,
+        target: Option<&str>,
+        ip: Option<&str>,
+        detail: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query("INSERT INTO audit_logs (at, user_id, action, target, ip, detail) VALUES (?, ?, ?, ?, ?, ?)")
+            .bind(now())
+            .bind(user_id)
+            .bind(action)
+            .bind(target)
+            .bind(ip)
+            .bind(detail)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_audit(&self, limit: i64) -> Result<Vec<AuditLog>> {
+        Ok(sqlx::query_as("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?")
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ambideploy_core::model::DeploymentStatus as S;
+
+    async fn db_with_app() -> (Db, Application) {
+        let db = Db::open_in_memory().await.unwrap();
+        let p = db.create_project("demo", "").await.unwrap();
+        let app = db
+            .create_application(&NewApplication {
+                project_id: p.id,
+                name: "web".into(),
+                image: "nginx:1.27".into(),
+                registry_id: None,
+                internal_port: 80,
+                replicas: 1,
+                cpu_limit_millis: None,
+                memory_limit_mb: Some(128),
+                health_check_path: Some("/".into()),
+                restart_policy: "unless-stopped".into(),
+            })
+            .await
+            .unwrap();
+        (db, app)
+    }
+
+    #[tokio::test]
+    async fn migrations_apply_and_initial_owner_requires_token() {
+        let db = Db::open_in_memory().await.unwrap();
+        assert_eq!(db.count_users().await.unwrap(), 0);
+        assert!(db.create_initial_owner("nope", "admin", "h").await.is_err());
+        db.create_setup_token("tokhash", 600).await.unwrap();
+        assert!(db.setup_token_valid("tokhash").await.unwrap());
+        let u = db.create_initial_owner("tokhash", "admin", "h").await.unwrap();
+        assert_eq!(u.role, "owner");
+        // token single-use and setup only once
+        assert!(!db.setup_token_valid("tokhash").await.unwrap());
+        db.create_setup_token("tok2", 600).await.unwrap();
+        assert!(matches!(db.create_initial_owner("tok2", "x", "h").await, Err(DbError::Conflict(_))));
+    }
+
+    #[tokio::test]
+    async fn expired_setup_token_rejected() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.create_setup_token("t", -1).await.unwrap();
+        assert!(db.create_initial_owner("t", "admin", "h").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sessions_expire() {
+        let db = Db::open_in_memory().await.unwrap();
+        let u = db.create_user("bob", "h", "admin").await.unwrap();
+        db.create_session("s1", &u.id, "csrf", 60, None, None).await.unwrap();
+        db.create_session("s2", &u.id, "csrf", -1, None, None).await.unwrap();
+        assert!(db.get_session("s1").await.unwrap().is_some());
+        assert!(db.get_session("s2").await.unwrap().is_none());
+        db.delete_session("s1").await.unwrap();
+        assert!(db.get_session("s1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn job_queue_per_app_lock_and_state_machine() {
+        let (db, app) = db_with_app().await;
+        let d1 = db.enqueue_deployment(&app.id, "nginx:1", "manual", None, None).await.unwrap();
+        let d2 = db.enqueue_deployment(&app.id, "nginx:2", "manual", None, None).await.unwrap();
+        let j1 = db.claim_next_job().await.unwrap().unwrap();
+        assert_eq!(j1.deployment_id, d1.id);
+        // same app: second job blocked while first is running
+        assert!(db.claim_next_job().await.unwrap().is_none());
+        db.transition_deployment(&d1.id, S::Pulling, None).await.unwrap();
+        assert!(db.transition_deployment(&d1.id, S::Queued, None).await.is_err());
+        db.transition_deployment(&d1.id, S::Success, None).await.unwrap();
+        let d = db.get_deployment(&d1.id).await.unwrap().unwrap();
+        assert!(d.finished_at.is_some() && d.started_at.is_some());
+        db.finish_job(&j1.id).await.unwrap();
+        let j2 = db.claim_next_job().await.unwrap().unwrap();
+        assert_eq!(j2.deployment_id, d2.id);
+        db.retry_job(&j2.id, 3600).await.unwrap();
+        assert!(db.claim_next_job().await.unwrap().is_none(), "backoff respected");
+    }
+
+    #[tokio::test]
+    async fn routes_from_domains_and_containers() {
+        let (db, app) = db_with_app().await;
+        db.add_domain(&NewDomain {
+            app_id: app.id.clone(),
+            domain: "web.example.com".into(),
+            path_prefix: "/".into(),
+            ssl_enabled: false,
+            redirect_https: false,
+            websocket_enabled: true,
+        })
+        .await
+        .unwrap();
+        // duplicate domain detected by UNIQUE constraint
+        let dup = db
+            .add_domain(&NewDomain {
+                app_id: app.id.clone(),
+                domain: "web.example.com".into(),
+                path_prefix: "/".into(),
+                ssl_enabled: false,
+                redirect_https: false,
+                websocket_enabled: true,
+            })
+            .await;
+        assert!(matches!(dup, Err(DbError::Conflict(_))));
+
+        let r = db.desired_routes().await.unwrap();
+        assert_eq!(r.len(), 1);
+        assert!(r[0].upstreams.is_empty());
+
+        let dep = db.enqueue_deployment(&app.id, "nginx", "manual", None, None).await.unwrap();
+        db.upsert_container(&DeploymentContainer {
+            deployment_id: dep.id.clone(),
+            container_id: "c1".into(),
+            container_name: "n".into(),
+            replica: 0,
+            upstream_host: Some("172.20.0.5".into()),
+            upstream_port: Some(80),
+            state: "running".into(),
+        })
+        .await
+        .unwrap();
+        db.set_current_deployment(&app.id, Some(&dep.id)).await.unwrap();
+        let r = db.desired_routes().await.unwrap();
+        assert_eq!(r[0].upstreams[0].host, "172.20.0.5");
+
+        let s1 = db.store_route_snapshot(r.clone()).await.unwrap();
+        let s2 = db.store_route_snapshot(r).await.unwrap();
+        assert_eq!(s1.version, 1);
+        assert_eq!(s2.version, 1, "unchanged routes do not bump version");
+        db.set_containers_state(&dep.id, "draining").await.unwrap();
+        let s3 = db.store_route_snapshot(db.desired_routes().await.unwrap()).await.unwrap();
+        assert_eq!(s3.version, 2);
+        assert!(s3.routes[0].upstreams.is_empty());
+        assert_eq!(db.latest_route_snapshot().await.unwrap().unwrap().version, 2);
+    }
+
+    #[tokio::test]
+    async fn file_db_wal_and_backup() {
+        let dir = std::env::temp_dir().join(format!("ambi-db-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("a.db")).await.unwrap();
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode").fetch_one(&db.pool).await.unwrap();
+        assert_eq!(mode, "wal");
+        let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys").fetch_one(&db.pool).await.unwrap();
+        assert_eq!(fk, 1);
+        db.create_project("p", "").await.unwrap();
+        db.backup_to(&dir.join("b.db")).await.unwrap();
+        let restored = Db::open(&dir.join("b.db")).await.unwrap();
+        assert_eq!(restored.list_projects().await.unwrap().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
