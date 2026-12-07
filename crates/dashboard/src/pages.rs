@@ -1,0 +1,732 @@
+//! Dashboard pages. View models are plain data filled from real backend
+//! state by the API crate.
+
+use leptos::prelude::*;
+
+use crate::{PageCtx, bare, fmt_bytes, fmt_time, layout, status_class};
+
+// ------------------------------------------------------------------ view models
+
+#[derive(Clone, Debug, Default)]
+pub struct SystemVm {
+    pub cpu_pct: f32,
+    pub mem_used: u64,
+    pub mem_total: u64,
+    pub disk_used: u64,
+    pub disk_total: u64,
+    pub load: (f64, f64, f64),
+    pub uptime_secs: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeploymentRow {
+    pub id: String,
+    pub app_id: String,
+    pub app_name: String,
+    pub status: String,
+    pub image: String,
+    pub trigger: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OverviewVm {
+    pub system: SystemVm,
+    pub apps: usize,
+    pub managed_containers: Option<usize>,
+    pub docker_version: Option<String>,
+    pub routes: usize,
+    pub proxy: Option<ProxySummary>,
+    pub recent: Vec<DeploymentRow>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProxySummary {
+    pub version: u64,
+    pub requests_total: u64,
+    pub active_requests: i64,
+    pub errors_5xx: u64,
+    pub unhealthy_upstreams: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProjectRow {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub apps: usize,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AppRow {
+    pub id: String,
+    pub name: String,
+    pub project_name: String,
+    pub image: String,
+    pub replicas: i64,
+    pub port: i64,
+    pub status: Option<String>,
+    pub domains: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnvRow {
+    pub key: String,
+    pub is_secret: bool,
+    /// Plain value for non-secret vars; `None` for secrets (never rendered).
+    pub value: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DomainRow {
+    pub id: String,
+    pub domain: String,
+    pub path_prefix: String,
+    pub app_id: String,
+    pub app_name: String,
+    pub redirect_https: bool,
+    pub websocket_enabled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContainerRow {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub state: String,
+    pub app_id: Option<String>,
+    pub deployment_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AppDetailVm {
+    pub id: String,
+    pub name: String,
+    pub project_name: String,
+    pub image: String,
+    pub internal_port: i64,
+    pub replicas: i64,
+    pub cpu_limit_millis: Option<i64>,
+    pub memory_limit_mb: Option<i64>,
+    pub health_check_path: Option<String>,
+    pub restart_policy: String,
+    pub current_deployment: Option<String>,
+    pub env: Vec<EnvRow>,
+    pub domains: Vec<DomainRow>,
+    pub deployments: Vec<DeploymentRow>,
+    pub containers: Vec<ContainerRow>,
+    pub can_write: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeploymentDetailVm {
+    pub row: DeploymentRow,
+    pub digest: Option<String>,
+    pub error: Option<String>,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub logs: Vec<String>,
+    pub terminal: bool,
+    pub can_write: bool,
+    pub is_current: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RouteRow {
+    pub domain: String,
+    pub path_prefix: String,
+    pub maintenance: bool,
+    pub upstreams: Vec<(String, bool)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProxyVm {
+    pub reachable: bool,
+    pub version: u64,
+    pub routes: Vec<RouteRow>,
+    pub metrics: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AuditRow {
+    pub at: i64,
+    pub user: String,
+    pub action: String,
+    pub target: String,
+    pub ip: String,
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn csrf(ctx: &PageCtx) -> impl IntoView + use<> {
+    let c = ctx.csrf.clone();
+    view! { <input type="hidden" name="_csrf" value=c/> }
+}
+
+fn pct(used: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        used as f64 * 100.0 / total as f64
+    }
+}
+
+fn short(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+fn deployments_table(rows: Vec<DeploymentRow>) -> impl IntoView {
+    if rows.is_empty() {
+        return view! { <p class="empty">"No deployments yet."</p> }.into_any();
+    }
+    view! {
+        <table>
+            <thead><tr><th>"Deployment"</th><th>"Application"</th><th>"Status"</th><th>"Image"</th><th>"Trigger"</th><th>"Created"</th></tr></thead>
+            <tbody>
+                {rows.into_iter().map(|d| {
+                    let href = format!("/deployments/{}", d.id);
+                    let app_href = format!("/apps/{}", d.app_id);
+                    view! {
+                        <tr>
+                            <td class="mono"><a href=href>{short(&d.id)}</a></td>
+                            <td><a href=app_href>{d.app_name}</a></td>
+                            <td><span class=status_class(&d.status)>{d.status.clone()}</span></td>
+                            <td class="mono">{d.image}</td>
+                            <td>{d.trigger}</td>
+                            <td class="muted">{fmt_time(d.created_at)}</td>
+                        </tr>
+                    }
+                }).collect_view()}
+            </tbody>
+        </table>
+    }
+    .into_any()
+}
+
+// ------------------------------------------------------------------ auth pages
+
+pub fn login(error: Option<&str>) -> String {
+    let err = error.map(|e| {
+        let e = e.to_string();
+        view! { <div class="flash err">{e}</div> }
+    });
+    bare(
+        "Sign in",
+        view! {
+            {err}
+            <form method="post" action="/login">
+                <div class="field"><label for="u">"Username"</label><input id="u" name="username" autocomplete="username" required/></div>
+                <div class="field"><label for="p">"Password"</label><input id="p" name="password" type="password" autocomplete="current-password" required/></div>
+                <button class="btn" type="submit">"Sign in"</button>
+            </form>
+        },
+    )
+}
+
+pub fn setup(token: &str, error: Option<&str>) -> String {
+    let err = error.map(|e| {
+        let e = e.to_string();
+        view! { <div class="flash err">{e}</div> }
+    });
+    let token = token.to_string();
+    bare(
+        "Create administrator",
+        view! {
+            <p class="muted">"Create the first administrator account. This page works only with the one-time setup token printed by the installer."</p>
+            {err}
+            <form method="post" action="/setup">
+                <input type="hidden" name="token" value=token/>
+                <div class="field"><label for="u">"Username"</label><input id="u" name="username" autocomplete="username" required pattern="[A-Za-z0-9_.-]{3,32}"/></div>
+                <div class="field"><label for="p">"Password (min. 12 characters)"</label><input id="p" name="password" type="password" minlength="12" autocomplete="new-password" required/></div>
+                <div class="field"><label for="p2">"Confirm password"</label><input id="p2" name="password_confirm" type="password" minlength="12" autocomplete="new-password" required/></div>
+                <button class="btn" type="submit">"Create account"</button>
+            </form>
+        },
+    )
+}
+
+pub fn setup_unavailable() -> String {
+    bare(
+        "Setup",
+        view! {
+            <p class="muted">"Setup is not available. Either an administrator already exists or the setup token is missing or expired."</p>
+            <p class="muted">"Generate a new token on the server with "<code>"sudo ambideploy setup-token"</code>"."</p>
+            <p><a href="/login">"Go to sign in"</a></p>
+        },
+    )
+}
+
+// ------------------------------------------------------------------ overview
+
+pub fn overview(ctx: &PageCtx, vm: OverviewVm) -> String {
+    let s = vm.system.clone();
+    let mem_pct = pct(s.mem_used, s.mem_total);
+    let disk_pct = pct(s.disk_used, s.disk_total);
+    let cpu_style = format!("width:{:.0}%", s.cpu_pct.clamp(0.0, 100.0));
+    let mem_style = format!("width:{mem_pct:.0}%");
+    let disk_style = format!("width:{disk_pct:.0}%");
+    let uptime = format!(
+        "{}d {}h",
+        s.uptime_secs / 86400,
+        (s.uptime_secs % 86400) / 3600
+    );
+    let load = format!("{:.2} / {:.2} / {:.2}", s.load.0, s.load.1, s.load.2);
+    let containers = vm
+        .managed_containers
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "worker offline".into());
+    let docker = vm
+        .docker_version
+        .clone()
+        .unwrap_or_else(|| "unavailable".into());
+    let proxy = match vm.proxy.clone() {
+        Some(p) => view! {
+            <div class="grid cols-4">
+                <div class="card stat"><div class="label">"Proxy requests"</div><div class="value">{p.requests_total}</div><div class="sub">"since proxy start"</div></div>
+                <div class="card stat"><div class="label">"Active requests"</div><div class="value">{p.active_requests}</div></div>
+                <div class="card stat"><div class="label">"5xx responses"</div><div class="value">{p.errors_5xx}</div></div>
+                <div class="card stat"><div class="label">"Unhealthy upstreams"</div><div class="value">{p.unhealthy_upstreams}</div><div class="sub">"route table v"{p.version}</div></div>
+            </div>
+        }
+        .into_any(),
+        None => view! { <div class="card"><span class="pill err">"proxy unreachable"</span><span class="muted">" The Pingora proxy admin socket did not respond."</span></div> }.into_any(),
+    };
+    let body = view! {
+        <div class="grid cols-4">
+            <div class="card stat"><div class="label">"CPU"</div><div class="value">{format!("{:.1}%", s.cpu_pct)}</div><div class="sub">"load "{load}</div><div class="meter"><span style=cpu_style></span></div></div>
+            <div class="card stat"><div class="label">"Memory"</div><div class="value">{format!("{mem_pct:.0}%")}</div><div class="sub">{fmt_bytes(s.mem_used)}" of "{fmt_bytes(s.mem_total)}</div><div class="meter"><span style=mem_style></span></div></div>
+            <div class="card stat"><div class="label">"Disk"</div><div class="value">{format!("{disk_pct:.0}%")}</div><div class="sub">{fmt_bytes(s.disk_used)}" of "{fmt_bytes(s.disk_total)}</div><div class="meter"><span style=disk_style></span></div></div>
+            <div class="card stat"><div class="label">"Uptime"</div><div class="value">{uptime}</div></div>
+            <div class="card stat"><div class="label">"Applications"</div><div class="value">{vm.apps}</div></div>
+            <div class="card stat"><div class="label">"Managed containers"</div><div class="value">{containers}</div><div class="sub">"Docker "{docker}</div></div>
+            <div class="card stat"><div class="label">"Routes"</div><div class="value">{vm.routes}</div></div>
+        </div>
+        {proxy}
+        <div class="card"><h2>"Recent deployments"</h2>{deployments_table(vm.recent)}</div>
+    };
+    layout(ctx, "Overview", body)
+}
+
+// ------------------------------------------------------------------ projects
+
+pub fn projects(ctx: &PageCtx, rows: Vec<ProjectRow>, can_write: bool) -> String {
+    let form = can_write.then(|| {
+        view! {
+            <div class="card"><h2>"New project"</h2>
+                <form method="post" action="/projects" class="form-row">
+                    {csrf(ctx)}
+                    <div class="field"><label>"Name"</label><input name="name" required pattern="[a-z0-9-]{1,48}" placeholder="my-project"/></div>
+                    <div class="field"><label>"Description"</label><input name="description" maxlength="200"/></div>
+                    <button class="btn" type="submit">"Create project"</button>
+                </form>
+            </div>
+        }
+    });
+    let csrf_v = ctx.csrf.clone();
+    let list = if rows.is_empty() {
+        view! { <p class="empty">"No projects yet."</p> }.into_any()
+    } else {
+        view! {
+            <table>
+                <thead><tr><th>"Name"</th><th>"Description"</th><th>"Applications"</th><th>"Created"</th><th></th></tr></thead>
+                <tbody>{rows.into_iter().map(|p| {
+                    let del = format!("/projects/{}/delete", p.id);
+                    let filter = format!("/apps?project={}", p.id);
+                    let c = csrf_v.clone();
+                    view! {
+                        <tr>
+                            <td><a href=filter>{p.name}</a></td>
+                            <td class="muted">{p.description}</td>
+                            <td>{p.apps}</td>
+                            <td class="muted">{fmt_time(p.created_at)}</td>
+                            <td>{(can_write && p.apps == 0).then(|| view! {
+                                <form class="inline" method="post" action=del>
+                                    <input type="hidden" name="_csrf" value=c/>
+                                    <button class="btn ghost small" type="submit">"Delete"</button>
+                                </form>
+                            })}</td>
+                        </tr>
+                    }
+                }).collect_view()}</tbody>
+            </table>
+        }
+        .into_any()
+    };
+    layout(
+        ctx,
+        "Projects",
+        view! { {form} <div class="card">{list}</div> },
+    )
+}
+
+// ------------------------------------------------------------------ applications
+
+pub fn apps(
+    ctx: &PageCtx,
+    rows: Vec<AppRow>,
+    projects: Vec<ProjectRow>,
+    can_write: bool,
+) -> String {
+    let form = (can_write && !projects.is_empty()).then(|| {
+        view! {
+            <div class="card"><h2>"New application (Docker image)"</h2>
+                <form method="post" action="/apps" class="form-row">
+                    {csrf(ctx)}
+                    <div class="field"><label>"Project"</label>
+                        <select name="project_id">{projects.into_iter().map(|p| view! { <option value=p.id>{p.name}</option> }).collect_view()}</select>
+                    </div>
+                    <div class="field"><label>"Name"</label><input name="name" required pattern="[a-z0-9-]{1,48}" placeholder="web"/></div>
+                    <div class="field"><label>"Image"</label><input name="image" required placeholder="ghcr.io/org/app:1.0.0"/></div>
+                    <div class="field"><label>"Internal port"</label><input name="internal_port" type="number" min="1" max="65535" value="80" required/></div>
+                    <div class="field"><label>"Health check path"</label><input name="health_check_path" placeholder="/health"/></div>
+                    <button class="btn" type="submit">"Create"</button>
+                </form>
+            </div>
+        }
+    });
+    let list = if rows.is_empty() {
+        view! { <p class="empty">"No applications yet. Create a project first, then add an application."</p> }.into_any()
+    } else {
+        view! {
+            <table>
+                <thead><tr><th>"Name"</th><th>"Project"</th><th>"Image"</th><th>"Replicas"</th><th>"Port"</th><th>"Domains"</th><th>"Status"</th></tr></thead>
+                <tbody>{rows.into_iter().map(|a| {
+                    let href = format!("/apps/{}", a.id);
+                    let status = a.status.unwrap_or_else(|| "NOT DEPLOYED".into());
+                    view! {
+                        <tr>
+                            <td><a href=href>{a.name}</a></td>
+                            <td>{a.project_name}</td>
+                            <td class="mono">{a.image}</td>
+                            <td>{a.replicas}</td>
+                            <td>{a.port}</td>
+                            <td class="mono">{a.domains.join(", ")}</td>
+                            <td><span class=status_class(&status)>{status.clone()}</span></td>
+                        </tr>
+                    }
+                }).collect_view()}</tbody>
+            </table>
+        }
+        .into_any()
+    };
+    layout(
+        ctx,
+        "Applications",
+        view! { {form} <div class="card">{list}</div> },
+    )
+}
+
+pub fn app_detail(ctx: &PageCtx, vm: AppDetailVm) -> String {
+    let id = vm.id.clone();
+    let w = vm.can_write;
+    let c = ctx.csrf.clone();
+    let deploy_action = format!("/apps/{id}/deploy");
+    let settings_action = format!("/apps/{id}/settings");
+    let env_action = format!("/apps/{id}/env");
+    let domain_action = format!("/apps/{id}/domains");
+    let delete_action = format!("/apps/{id}/delete");
+    let current = vm.current_deployment.clone().map(|d| {
+        let href = format!("/deployments/{d}");
+        view! { <a class="mono" href=href>{short(&d)}</a> }
+    });
+    let actions = w.then(|| {
+        let c = c.clone();
+        view! {
+            <form class="inline" method="post" action=deploy_action>
+                <input type="hidden" name="_csrf" value=c/>
+                <button class="btn" type="submit">"Deploy now"</button>
+            </form>
+        }
+    });
+    let env_rows = vm
+        .env
+        .into_iter()
+        .map(|e| {
+            let del = format!("/apps/{id}/env/{}/delete", e.key);
+            let c = c.clone();
+            let shown = match e.value {
+                Some(v) => v,
+                None => "•••••••• (secret)".into(),
+            };
+            view! {
+                <tr>
+                    <td class="mono">{e.key}</td>
+                    <td class="mono">{shown}</td>
+                    <td>{w.then(|| view! {
+                        <form class="inline" method="post" action=del><input type="hidden" name="_csrf" value=c/><button class="btn ghost small" type="submit">"Remove"</button></form>
+                    })}</td>
+                </tr>
+            }
+        })
+        .collect_view();
+    let domain_rows = vm
+        .domains
+        .into_iter()
+        .map(|d| {
+            let del = format!("/domains/{}/delete", d.id);
+            let c = c.clone();
+            let url = format!("http://{}{}", d.domain.trim_start_matches("*."), if d.path_prefix == "/" { "" } else { &d.path_prefix });
+            view! {
+                <tr>
+                    <td class="mono"><a href=url.clone() rel="noopener noreferrer" target="_blank">{d.domain}</a></td>
+                    <td class="mono">{d.path_prefix}</td>
+                    <td>{if d.redirect_https { "yes" } else { "no" }}</td>
+                    <td>{if d.websocket_enabled { "yes" } else { "no" }}</td>
+                    <td>{w.then(|| view! {
+                        <form class="inline" method="post" action=del><input type="hidden" name="_csrf" value=c/><button class="btn ghost small" type="submit">"Remove"</button></form>
+                    })}</td>
+                </tr>
+            }
+        })
+        .collect_view();
+    let container_rows = vm
+        .containers
+        .into_iter()
+        .map(|k| {
+            view! {
+                <tr><td class="mono">{k.name}</td><td class="mono">{short(&k.id)}</td><td><span class=status_class(&k.state)>{k.state.clone()}</span></td><td class="mono">{k.deployment_id.map(|d| short(&d)).unwrap_or_default()}</td></tr>
+            }
+        })
+        .collect_view();
+    let hc = vm.health_check_path.clone().unwrap_or_default();
+    let cpu = vm
+        .cpu_limit_millis
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let mem = vm
+        .memory_limit_mb
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let rp = vm.restart_policy.clone();
+    let settings = w.then(|| {
+        let c = c.clone();
+        let policies = ["unless-stopped", "always", "on-failure", "no"]
+            .into_iter()
+            .map(|p| view! { <option value=p selected=p == rp>{p}</option> })
+            .collect_view();
+        view! {
+            <div class="card"><h2>"Configuration"</h2>
+                <form method="post" action=settings_action class="form-row">
+                    <input type="hidden" name="_csrf" value=c/>
+                    <div class="field"><label>"Image"</label><input name="image" value=vm.image.clone() required/></div>
+                    <div class="field"><label>"Internal port"</label><input name="internal_port" type="number" min="1" max="65535" value=vm.internal_port.to_string() required/></div>
+                    <div class="field"><label>"Replicas"</label><input name="replicas" type="number" min="1" max="32" value=vm.replicas.to_string() required/></div>
+                    <div class="field"><label>"CPU limit (millicores)"</label><input name="cpu_limit_millis" type="number" min="10" value=cpu/></div>
+                    <div class="field"><label>"Memory limit (MiB)"</label><input name="memory_limit_mb" type="number" min="16" value=mem/></div>
+                    <div class="field"><label>"Health check path"</label><input name="health_check_path" value=hc placeholder="/health"/></div>
+                    <div class="field"><label>"Restart policy"</label><select name="restart_policy">{policies}</select></div>
+                    <button class="btn" type="submit">"Save"</button>
+                </form>
+                <p class="muted">"Changes apply on the next deployment."</p>
+            </div>
+        }
+    });
+    let env_form = w.then(|| {
+        let c = c.clone();
+        view! {
+            <form method="post" action=env_action class="form-row" style="margin-top:12px">
+                <input type="hidden" name="_csrf" value=c/>
+                <div class="field"><label>"Key"</label><input name="key" required pattern="[A-Za-z_][A-Za-z0-9_]*" placeholder="DATABASE_URL"/></div>
+                <div class="field"><label>"Value"</label><input name="value" type="password" autocomplete="off"/></div>
+                <div class="field" style="max-width:120px"><label>"Secret"</label><select name="secret"><option value="1">"yes"</option><option value="0">"no"</option></select></div>
+                <button class="btn" type="submit">"Set variable"</button>
+            </form>
+        }
+    });
+    let domain_form = w.then(|| {
+        let c = c.clone();
+        view! {
+            <form method="post" action=domain_action class="form-row" style="margin-top:12px">
+                <input type="hidden" name="_csrf" value=c/>
+                <div class="field"><label>"Domain"</label><input name="domain" required placeholder="app.example.com"/></div>
+                <div class="field"><label>"Path prefix"</label><input name="path_prefix" value="/"/></div>
+                <div class="field" style="max-width:150px"><label>"Redirect to HTTPS"</label><select name="redirect_https"><option value="0">"no"</option><option value="1">"yes"</option></select></div>
+                <button class="btn" type="submit">"Add domain"</button>
+            </form>
+        }
+    });
+    let danger = w.then(|| {
+        let c = c.clone();
+        view! {
+            <div class="card danger-zone"><h2>"Danger zone"</h2>
+                <p class="muted">"Deleting the application stops and removes its containers and routes. Images and volumes are kept."</p>
+                <form method="post" action=delete_action>
+                    <input type="hidden" name="_csrf" value=c/>
+                    <div class="form-row"><div class="field"><label>"Type the application name to confirm"</label><input name="confirm" required/></div>
+                    <button class="btn danger" type="submit">"Delete application"</button></div>
+                </form>
+            </div>
+        }
+    });
+    let title = vm.name.clone();
+    let body = view! {
+        <div class="card">
+            <div class="form-row" style="justify-content:space-between">
+                <dl class="kv">
+                    <dt>"Project"</dt><dd>{vm.project_name}</dd>
+                    <dt>"Image"</dt><dd class="mono">{vm.image.clone()}</dd>
+                    <dt>"Port / replicas"</dt><dd>{vm.internal_port}" / "{vm.replicas}</dd>
+                    <dt>"Current deployment"</dt><dd>{match current { Some(v) => v.into_any(), None => view! { <span class="muted">"none"</span> }.into_any() }}</dd>
+                </dl>
+                <div>{actions}</div>
+            </div>
+        </div>
+        {settings}
+        <div class="grid cols-2">
+            <div class="card"><h2>"Environment variables"</h2>
+                <table><thead><tr><th>"Key"</th><th>"Value"</th><th></th></tr></thead><tbody>{env_rows}</tbody></table>
+                {env_form}
+            </div>
+            <div class="card"><h2>"Domains"</h2>
+                <table><thead><tr><th>"Domain"</th><th>"Path"</th><th>"HTTPS redirect"</th><th>"WebSocket"</th><th></th></tr></thead><tbody>{domain_rows}</tbody></table>
+                {domain_form}
+            </div>
+        </div>
+        <div class="card"><h2>"Containers"</h2>
+            <table><thead><tr><th>"Name"</th><th>"ID"</th><th>"State"</th><th>"Deployment"</th></tr></thead><tbody>{container_rows}</tbody></table>
+        </div>
+        <div class="card"><h2>"Deployment history"</h2>{deployments_table(vm.deployments)}</div>
+        {danger}
+    };
+    layout(ctx, &title, body)
+}
+
+// ------------------------------------------------------------------ deployments
+
+pub fn deployments(ctx: &PageCtx, rows: Vec<DeploymentRow>) -> String {
+    layout(
+        ctx,
+        "Deployments",
+        view! { <div class="card">{deployments_table(rows)}</div> },
+    )
+}
+
+pub fn deployment_detail(ctx: &PageCtx, vm: DeploymentDetailVm) -> String {
+    let d = vm.row.clone();
+    let app_href = format!("/apps/{}", d.app_id);
+    let cancel = (vm.can_write && !vm.terminal).then(|| {
+        let action = format!("/deployments/{}/cancel", d.id);
+        let c = ctx.csrf.clone();
+        view! { <form class="inline" method="post" action=action><input type="hidden" name="_csrf" value=c/><button class="btn ghost" type="submit">"Cancel deployment"</button></form> }
+    });
+    let rollback = (vm.can_write && vm.terminal && d.status == "SUCCESS" && !vm.is_current).then(|| {
+        let action = format!("/deployments/{}/rollback", d.id);
+        let c = ctx.csrf.clone();
+        view! { <form class="inline" method="post" action=action><input type="hidden" name="_csrf" value=c/><button class="btn" type="submit">"Roll back to this deployment"</button></form> }
+    });
+    let refresh = (!vm.terminal).then(|| view! { <meta http-equiv="refresh" content="2"/> });
+    let logs = if vm.logs.is_empty() {
+        "Waiting for output…".to_string()
+    } else {
+        vm.logs.join("\n")
+    };
+    let title = format!("Deployment {}", short(&d.id));
+    let body = view! {
+        {refresh}
+        <div class="card">
+            <dl class="kv">
+                <dt>"Application"</dt><dd><a href=app_href>{d.app_name}</a></dd>
+                <dt>"Status"</dt><dd><span class=status_class(&d.status)>{d.status.clone()}</span>{vm.is_current.then(|| view! { <span class="badge">"live"</span> })}</dd>
+                <dt>"Image"</dt><dd class="mono">{d.image}</dd>
+                <dt>"Digest"</dt><dd class="mono">{vm.digest.unwrap_or_else(|| "—".into())}</dd>
+                <dt>"Trigger"</dt><dd>{d.trigger}</dd>
+                <dt>"Created"</dt><dd>{fmt_time(d.created_at)}</dd>
+                <dt>"Finished"</dt><dd>{vm.finished_at.map(fmt_time).unwrap_or_else(|| "—".into())}</dd>
+                {vm.error.map(|e| view! { <dt>"Error"</dt><dd class="mono">{e}</dd> })}
+            </dl>
+            <div class="form-row" style="margin-top:12px">{cancel}{rollback}</div>
+        </div>
+        <div class="card"><h2>"Logs"</h2><pre class="logs">{logs}</pre></div>
+    };
+    layout(ctx, &title, body)
+}
+
+// ------------------------------------------------------------------ containers, proxy, domains, audit
+
+pub fn containers(ctx: &PageCtx, rows: Option<Vec<ContainerRow>>) -> String {
+    let body = match rows {
+        None => view! { <div class="card"><span class="pill err">"worker unreachable"</span><span class="muted">" The privileged Docker worker did not respond."</span></div> }.into_any(),
+        Some(rows) if rows.is_empty() => view! { <div class="card"><p class="empty">"No AmbiDeploy-managed containers."</p></div> }.into_any(),
+        Some(rows) => view! {
+            <div class="card"><table>
+                <thead><tr><th>"Name"</th><th>"ID"</th><th>"Image"</th><th>"State"</th><th>"Application"</th></tr></thead>
+                <tbody>{rows.into_iter().map(|k| {
+                    let app = k.app_id.clone().map(|a| { let h = format!("/apps/{a}"); view! { <a href=h>"open"</a> } });
+                    view! { <tr><td class="mono">{k.name}</td><td class="mono">{short(&k.id)}</td><td class="mono">{k.image}</td><td><span class=status_class(&k.state)>{k.state.clone()}</span></td><td>{app}</td></tr> }
+                }).collect_view()}</tbody>
+            </table>
+            <p class="muted">"Only containers labelled io.ambideploy.managed=true are shown or managed."</p></div>
+        }
+        .into_any(),
+    };
+    layout(ctx, "Containers", body)
+}
+
+pub fn proxy(ctx: &PageCtx, vm: ProxyVm) -> String {
+    let status = if vm.reachable {
+        view! { <span class="pill ok">"running"</span> }.into_any()
+    } else {
+        view! { <span class="pill err">"unreachable"</span> }.into_any()
+    };
+    let routes = if vm.routes.is_empty() {
+        view! { <p class="empty">"No active routes. Add a domain to an application and deploy it."</p> }.into_any()
+    } else {
+        view! {
+            <table><thead><tr><th>"Domain"</th><th>"Path"</th><th>"Upstreams"</th><th>"Mode"</th></tr></thead>
+            <tbody>{vm.routes.into_iter().map(|r| view! {
+                <tr>
+                    <td class="mono">{r.domain}</td>
+                    <td class="mono">{r.path_prefix}</td>
+                    <td>{if r.upstreams.is_empty() { view! { <span class="pill err">"no upstreams (503)"</span> }.into_any() } else {
+                        r.upstreams.into_iter().map(|(a, ok)| view! { <div><span class=if ok { "pill ok" } else { "pill err" }>{if ok { "healthy" } else { "unhealthy" }}</span>" "<span class="mono">{a}</span></div> }).collect_view().into_any()
+                    }}</td>
+                    <td>{if r.maintenance { "maintenance" } else { "serving" }}</td>
+                </tr>
+            }).collect_view()}</tbody></table>
+        }
+        .into_any()
+    };
+    let metrics = vm
+        .metrics
+        .into_iter()
+        .map(|(k, v)| view! { <tr><td class="mono">{k}</td><td class="mono">{v}</td></tr> })
+        .collect_view();
+    let body = view! {
+        <div class="card"><dl class="kv"><dt>"Engine"</dt><dd>"Cloudflare Pingora"</dd><dt>"Status"</dt><dd>{status}</dd><dt>"Routing table version"</dt><dd>{vm.version}</dd></dl></div>
+        <div class="card"><h2>"Active routes and upstream health"</h2>{routes}</div>
+        <div class="card"><h2>"Proxy metrics"</h2><table><tbody>{metrics}</tbody></table></div>
+    };
+    layout(ctx, "Reverse Proxy", body)
+}
+
+pub fn domains(ctx: &PageCtx, rows: Vec<DomainRow>) -> String {
+    let body = if rows.is_empty() {
+        view! { <div class="card"><p class="empty">"No domains configured. Add one from an application page."</p></div> }.into_any()
+    } else {
+        view! { <div class="card"><table>
+            <thead><tr><th>"Domain"</th><th>"Path"</th><th>"Application"</th><th>"HTTPS redirect"</th></tr></thead>
+            <tbody>{rows.into_iter().map(|d| { let h = format!("/apps/{}", d.app_id); view! {
+                <tr><td class="mono">{d.domain}</td><td class="mono">{d.path_prefix}</td><td><a href=h>{d.app_name}</a></td><td>{if d.redirect_https { "yes" } else { "no" }}</td></tr>
+            }}).collect_view()}</tbody></table></div> }
+        .into_any()
+    };
+    layout(ctx, "Domains", body)
+}
+
+pub fn audit(ctx: &PageCtx, rows: Vec<AuditRow>) -> String {
+    let body = view! { <div class="card"><table>
+    <thead><tr><th>"Time"</th><th>"User"</th><th>"Action"</th><th>"Target"</th><th>"IP"</th></tr></thead>
+    <tbody>{rows.into_iter().map(|a| view! {
+        <tr><td class="muted">{fmt_time(a.at)}</td><td>{a.user}</td><td class="mono">{a.action}</td><td class="mono">{a.target}</td><td class="mono">{a.ip}</td></tr>
+    }).collect_view()}</tbody></table></div> };
+    layout(ctx, "Audit Log", body)
+}
+
+pub fn not_found(ctx: &PageCtx) -> String {
+    layout(
+        ctx,
+        "Not found",
+        view! { <div class="card"><p>"The requested resource does not exist."</p></div> },
+    )
+}

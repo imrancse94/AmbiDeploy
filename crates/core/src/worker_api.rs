@@ -7,7 +7,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::model::{validate_env_key, validate_env_value, validate_image_ref, validate_resource_name};
+use crate::model::{
+    validate_env_key, validate_env_value, validate_image_ref, validate_resource_name,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistryAuth {
@@ -53,18 +55,27 @@ impl RunRequest {
         validate_resource_name(&self.app_name)?;
         validate_image_ref(&self.image)?;
         for id in [&self.project_id, &self.app_id, &self.deployment_id] {
-            if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-                return Err(CoreError::InvalidName("identifier contains invalid characters".into()));
+            if id.is_empty()
+                || id.len() > 64
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(CoreError::InvalidName(
+                    "identifier contains invalid characters".into(),
+                ));
             }
         }
         if self.replica > 31 {
             return Err(CoreError::InvalidName("replica index out of range".into()));
         }
         if self.internal_port == 0 {
-            return Err(CoreError::InvalidUpstream("internal port must be 1-65535".into()));
+            return Err(CoreError::InvalidUpstream(
+                "internal port must be 1-65535".into(),
+            ));
         }
         if self.env.len() > 512 {
-            return Err(CoreError::InvalidEnv("too many environment variables".into()));
+            return Err(CoreError::InvalidEnv(
+                "too many environment variables".into(),
+            ));
         }
         for (k, v) in &self.env {
             validate_env_key(k)?;
@@ -80,7 +91,10 @@ impl RunRequest {
         {
             return Err(CoreError::InvalidName("memory limit out of range".into()));
         }
-        if !matches!(self.restart_policy.as_str(), "no" | "always" | "unless-stopped" | "on-failure") {
+        if !matches!(
+            self.restart_policy.as_str(),
+            "no" | "always" | "unless-stopped" | "on-failure"
+        ) {
             return Err(CoreError::InvalidName("invalid restart policy".into()));
         }
         Ok(())
@@ -88,7 +102,12 @@ impl RunRequest {
 
     /// Deterministic container name: idempotent retries reuse it.
     pub fn container_name(&self) -> String {
-        let short: String = self.deployment_id.chars().filter(|c| *c != '-').take(8).collect();
+        let short: String = self
+            .deployment_id
+            .chars()
+            .filter(|c| *c != '-')
+            .take(8)
+            .collect();
         format!("ambi-{}-{}-{}", self.app_name, short, self.replica)
     }
 

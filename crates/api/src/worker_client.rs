@@ -1,0 +1,173 @@
+//! Typed client for the privileged worker's Unix-socket API.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use ambideploy_core::ipc;
+use ambideploy_core::worker_api::*;
+
+#[derive(Debug, thiserror::Error)]
+pub enum WorkerClientError {
+    #[error("worker unreachable: {0}")]
+    Unreachable(String),
+    #[error("worker rejected request ({status}): {message}")]
+    Rejected { status: u16, message: String },
+    #[error("invalid worker response: {0}")]
+    Decode(String),
+}
+
+impl WorkerClientError {
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self, Self::Unreachable(_))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WorkerClient {
+    socket: PathBuf,
+    token: String,
+}
+
+impl WorkerClient {
+    pub fn new(socket: PathBuf, token: String) -> Self {
+        Self { socket, token }
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&impl Serialize>,
+        timeout: Duration,
+    ) -> Result<Option<T>, WorkerClientError> {
+        let body = body.map(|b| serde_json::to_vec(b).expect("serializable"));
+        let r = ipc::request(&self.socket, method, path, &self.token, body, timeout)
+            .await
+            .map_err(|e| WorkerClientError::Unreachable(e.to_string()))?;
+        if !r.is_success() {
+            let message = serde_json::from_slice::<WorkerError>(&r.body)
+                .map(|e| e.error)
+                .unwrap_or_else(|_| String::from_utf8_lossy(&r.body).chars().take(300).collect());
+            return Err(WorkerClientError::Rejected {
+                status: r.status,
+                message,
+            });
+        }
+        if r.status == 204 || r.body.is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_slice(&r.body)
+            .map(Some)
+            .map_err(|e| WorkerClientError::Decode(e.to_string()))
+    }
+
+    pub async fn system(&self) -> Result<SystemInfo, WorkerClientError> {
+        self.call::<SystemInfo>("GET", "/v1/system", None::<&()>, Duration::from_secs(10))
+            .await?
+            .ok_or_else(|| WorkerClientError::Decode("empty".into()))
+    }
+
+    pub async fn pull(&self, req: &PullRequest) -> Result<PullResponse, WorkerClientError> {
+        self.call(
+            "POST",
+            "/v1/images/pull",
+            Some(req),
+            Duration::from_secs(1800),
+        )
+        .await?
+        .ok_or_else(|| WorkerClientError::Decode("empty".into()))
+    }
+
+    pub async fn run(&self, req: &RunRequest) -> Result<RunResponse, WorkerClientError> {
+        self.call(
+            "POST",
+            "/v1/containers",
+            Some(req),
+            Duration::from_secs(300),
+        )
+        .await?
+        .ok_or_else(|| WorkerClientError::Decode("empty".into()))
+    }
+
+    pub async fn inspect(&self, id: &str) -> Result<ContainerStatus, WorkerClientError> {
+        self.call::<ContainerStatus>(
+            "GET",
+            &format!("/v1/containers/{}", enc(id)),
+            None::<&()>,
+            Duration::from_secs(30),
+        )
+        .await?
+        .ok_or_else(|| WorkerClientError::Decode("empty".into()))
+    }
+
+    pub async fn list(
+        &self,
+        app_id: Option<&str>,
+    ) -> Result<Vec<ContainerStatus>, WorkerClientError> {
+        let path = match app_id {
+            Some(a) => format!("/v1/containers?app_id={}", enc(a)),
+            None => "/v1/containers".into(),
+        };
+        Ok(self
+            .call("GET", &path, None::<&()>, Duration::from_secs(30))
+            .await?
+            .unwrap_or_default())
+    }
+
+    pub async fn stop(&self, id: &str, timeout_secs: u32) -> Result<(), WorkerClientError> {
+        self.call::<serde_json::Value>(
+            "POST",
+            &format!("/v1/containers/{}/stop", enc(id)),
+            Some(&StopRequest { timeout_secs }),
+            Duration::from_secs(u64::from(timeout_secs) + 60),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn remove(&self, id: &str) -> Result<(), WorkerClientError> {
+        match self
+            .call::<serde_json::Value>(
+                "DELETE",
+                &format!("/v1/containers/{}", enc(id)),
+                None::<&()>,
+                Duration::from_secs(120),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            // Already gone: removal is idempotent.
+            Err(WorkerClientError::Rejected { status: 404, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn logs(&self, id: &str, tail: u32) -> Result<Vec<String>, WorkerClientError> {
+        let r: Option<LogsResponse> = self
+            .call(
+                "GET",
+                &format!("/v1/containers/{}/logs?tail={tail}", enc(id)),
+                None::<&()>,
+                Duration::from_secs(60),
+            )
+            .await?;
+        Ok(r.map(|r| r.lines).unwrap_or_default())
+    }
+}
+
+/// Container ids/names are `[A-Za-z0-9_.-]`; anything else is rejected by
+/// replacing it so it can never alter the request path.
+fn enc(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}

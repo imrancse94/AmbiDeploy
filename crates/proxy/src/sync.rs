@@ -29,7 +29,11 @@ pub fn apply(state: &ProxyState, snap: &RouteSnapshot) -> bool {
     match state.table.apply(snap) {
         Ok(v) => {
             state.metrics.route_version.store(v, Relaxed);
-            tracing::info!(version = v, routes = snap.routes.len(), "routing table activated");
+            tracing::info!(
+                version = v,
+                routes = snap.routes.len(),
+                "routing table activated"
+            );
             true
         }
         Err(e) => {
@@ -70,7 +74,16 @@ pub async fn run(cfg: SyncConfig, state: Arc<ProxyState>) {
     loop {
         let after = state.table.version();
         let path = format!("/internal/v1/routes?after={after}&wait=25");
-        match ipc::request(&cfg.socket, "GET", &path, &cfg.token, None, Duration::from_secs(35)).await {
+        match ipc::request(
+            &cfg.socket,
+            "GET",
+            &path,
+            &cfg.token,
+            None,
+            Duration::from_secs(35),
+        )
+        .await
+        {
             Ok(r) if r.status == 200 => {
                 backoff = Duration::from_millis(500);
                 match serde_json::from_slice::<RouteSnapshot>(&r.body) {

@@ -138,12 +138,18 @@ mod tests {
 
     #[test]
     fn normalizes_case_and_trailing_dot() {
-        assert_eq!(normalize_hostname("API.Example.COM.").unwrap(), "api.example.com");
+        assert_eq!(
+            normalize_hostname("API.Example.COM.").unwrap(),
+            "api.example.com"
+        );
     }
 
     #[test]
     fn converts_idn_to_punycode() {
-        assert_eq!(normalize_hostname("bücher.example").unwrap(), "xn--bcher-kva.example");
+        assert_eq!(
+            normalize_hostname("bücher.example").unwrap(),
+            "xn--bcher-kva.example"
+        );
     }
 
     #[test]
@@ -177,7 +183,10 @@ mod tests {
 
     #[test]
     fn request_host_strips_port() {
-        assert_eq!(normalize_request_host("App.example.com:8080").as_deref(), Some("app.example.com"));
+        assert_eq!(
+            normalize_request_host("App.example.com:8080").as_deref(),
+            Some("app.example.com")
+        );
         assert_eq!(normalize_request_host("[::1]:80"), None);
         assert_eq!(normalize_request_host("evil.com:abc"), None);
         assert_eq!(normalize_request_host("127.0.0.1"), None);

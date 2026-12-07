@@ -62,11 +62,19 @@ impl IpNet {
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.addr, ip) {
             (IpAddr::V4(n), IpAddr::V4(i)) => {
-                let mask = if self.prefix == 0 { 0 } else { u32::MAX << (32 - self.prefix) };
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - self.prefix)
+                };
                 (u32::from(n) & mask) == (u32::from(i) & mask)
             }
             (IpAddr::V6(n), IpAddr::V6(i)) => {
-                let mask = if self.prefix == 0 { 0 } else { u128::MAX << (128 - self.prefix) };
+                let mask = if self.prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - self.prefix)
+                };
                 (u128::from(n) & mask) == (u128::from(i) & mask)
             }
             _ => false,
@@ -162,7 +170,9 @@ async fn respond_html(session: &mut Session, status: u16, body: &'static str) ->
     resp.insert_header("x-content-type-options", "nosniff")?;
     session.set_keepalive(None);
     session.write_response_header(Box::new(resp), false).await?;
-    session.write_response_body(Some(Bytes::from_static(body.as_bytes())), true).await?;
+    session
+        .write_response_body(Some(Bytes::from_static(body.as_bytes())), true)
+        .await?;
     Ok(())
 }
 
@@ -171,7 +181,13 @@ fn is_tls(digest: Option<&Digest>) -> bool {
 }
 
 impl AmbiProxy {
-    async fn finish(&self, session: &mut Session, ctx: &mut Ctx, status: u16, body: &'static str) -> Result<bool> {
+    async fn finish(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+        status: u16,
+        body: &'static str,
+    ) -> Result<bool> {
         ctx.status = status;
         respond_html(session, status, body).await?;
         Ok(true)
@@ -193,13 +209,22 @@ impl ProxyHttp for AmbiProxy {
         m.active_requests.fetch_add(1, Relaxed);
         ctx.counted_active = true;
         ctx.tls = is_tls(session.digest());
-        ctx.client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+        ctx.client_ip = session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|a| a.ip());
 
         let req = session.req_header();
         // Request smuggling: Pingora's HTTP/1 parser rejects invalid framing
         // and, for CL+TE, drops CL and disables keep-alive (RFC 9112 6.3).
         // Additionally refuse duplicate Content-Length outright.
-        if req.headers.get_all(http::header::CONTENT_LENGTH).iter().count() > 1 {
+        if req
+            .headers
+            .get_all(http::header::CONTENT_LENGTH)
+            .iter()
+            .count()
+            > 1
+        {
             return self.finish(session, ctx, 400, pages::page(400)).await;
         }
         let host = match request_host(req) {
@@ -241,7 +266,10 @@ impl ProxyHttp for AmbiProxy {
             return self.finish(session, ctx, 403, pages::page(403)).await;
         }
 
-        ctx.body_limit = route.config.max_body_bytes.unwrap_or(self.state.cfg.max_body_bytes);
+        ctx.body_limit = route
+            .config
+            .max_body_bytes
+            .unwrap_or(self.state.cfg.max_body_bytes);
         let declared = session
             .req_header()
             .headers
@@ -267,14 +295,21 @@ impl ProxyHttp for AmbiProxy {
         if let Some(b) = body {
             ctx.body_seen += b.len() as u64;
             if ctx.body_seen > ctx.body_limit {
-                self.state.metrics.body_too_large_total.fetch_add(1, Relaxed);
+                self.state
+                    .metrics
+                    .body_too_large_total
+                    .fetch_add(1, Relaxed);
                 return Error::e_explain(HTTPStatus(413), "request body exceeds limit");
             }
         }
         Ok(())
     }
 
-    async fn upstream_peer(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {
+    async fn upstream_peer(
+        &self,
+        session: &mut Session,
+        ctx: &mut Self::CTX,
+    ) -> Result<Box<HttpPeer>> {
         let route = ctx
             .route
             .clone()
@@ -284,7 +319,10 @@ impl ProxyHttp for AmbiProxy {
         let addr = route
             .select_upstream(|a| health.is_healthy(a) && !tried.contains(a))
             .ok_or_else(|| {
-                self.state.metrics.no_healthy_upstream_total.fetch_add(1, Relaxed);
+                self.state
+                    .metrics
+                    .no_healthy_upstream_total
+                    .fetch_add(1, Relaxed);
                 Error::explain(HTTPStatus(503), "no healthy upstream")
             })?;
         ctx.upstream = Some(addr);
@@ -292,8 +330,12 @@ impl ProxyHttp for AmbiProxy {
 
         let mut peer = HttpPeer::new(addr, false, String::new());
         let o = &mut peer.options;
-        o.connection_timeout = Some(Duration::from_millis(self.state.cfg.upstream_connect_timeout_ms));
-        o.total_connection_timeout = Some(Duration::from_millis(self.state.cfg.upstream_connect_timeout_ms * 2));
+        o.connection_timeout = Some(Duration::from_millis(
+            self.state.cfg.upstream_connect_timeout_ms,
+        ));
+        o.total_connection_timeout = Some(Duration::from_millis(
+            self.state.cfg.upstream_connect_timeout_ms * 2,
+        ));
         o.idle_timeout = Some(Duration::from_secs(60));
         o.write_timeout = Some(Duration::from_secs(30));
         // WebSockets / SSE / streaming can legitimately be idle for long.
@@ -306,7 +348,9 @@ impl ProxyHttp for AmbiProxy {
         o.read_timeout = if streaming {
             None
         } else {
-            Some(Duration::from_millis(self.state.cfg.upstream_read_timeout_ms))
+            Some(Duration::from_millis(
+                self.state.cfg.upstream_read_timeout_ms,
+            ))
         };
         Ok(Box::new(peer))
     }
@@ -329,7 +373,14 @@ impl ProxyHttp for AmbiProxy {
         } else {
             None
         };
-        for h in ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-forwarded-port", "x-real-ip", "forwarded"] {
+        for h in [
+            "x-forwarded-for",
+            "x-forwarded-proto",
+            "x-forwarded-host",
+            "x-forwarded-port",
+            "x-real-ip",
+            "forwarded",
+        ] {
             if !trusted_peer || h == "x-forwarded-host" || h == "x-forwarded-port" {
                 upstream.remove_header(h);
             }
@@ -365,20 +416,37 @@ impl ProxyHttp for AmbiProxy {
         Ok(())
     }
 
-    fn fail_to_connect(&self, _session: &mut Session, peer: &HttpPeer, ctx: &mut Self::CTX, mut e: Box<Error>) -> Box<Error> {
-        self.state.metrics.upstream_connect_failures.fetch_add(1, Relaxed);
+    fn fail_to_connect(
+        &self,
+        _session: &mut Session,
+        peer: &HttpPeer,
+        ctx: &mut Self::CTX,
+        mut e: Box<Error>,
+    ) -> Box<Error> {
+        self.state
+            .metrics
+            .upstream_connect_failures
+            .fetch_add(1, Relaxed);
         if let Some(addr) = peer._address.as_inet() {
             self.state.health.record_failure(*addr);
         }
         // Connection never established: safe to retry another upstream.
-        let others = ctx.route.as_ref().is_some_and(|r| r.upstreams.len() > ctx.tried.len());
+        let others = ctx
+            .route
+            .as_ref()
+            .is_some_and(|r| r.upstreams.len() > ctx.tried.len());
         if ctx.tried.len() < MAX_TRIES && others {
             e.set_retry(true);
         }
         e
     }
 
-    async fn fail_to_proxy(&self, session: &mut Session, e: &Error, ctx: &mut Self::CTX) -> FailToProxy {
+    async fn fail_to_proxy(
+        &self,
+        session: &mut Session,
+        e: &Error,
+        ctx: &mut Self::CTX,
+    ) -> FailToProxy {
         let code = match e.etype() {
             HTTPStatus(c) => *c,
             ConnectTimedout | ConnectRefused | ConnectNoRoute | ConnectError => 502,
@@ -396,7 +464,10 @@ impl ProxyHttp for AmbiProxy {
             ctx.status = code;
             let _ = respond_html(session, code, pages::page(code)).await;
         }
-        FailToProxy { error_code: code, can_reuse_downstream: false }
+        FailToProxy {
+            error_code: code,
+            can_reuse_downstream: false,
+        }
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Self::CTX) {
@@ -429,7 +500,11 @@ impl ProxyHttp for AmbiProxy {
 /// Build the Pingora server: HTTP listener, background route sync, active
 /// health checks and the admin socket. TLS listener is added by the caller
 /// once certificates are configured.
-pub fn build_server(state: Arc<ProxyState>, sync: Option<sync::SyncConfig>, admin_socket: Option<std::path::PathBuf>) -> Server {
+pub fn build_server(
+    state: Arc<ProxyState>,
+    sync: Option<sync::SyncConfig>,
+    admin: Option<(std::path::PathBuf, String)>,
+) -> Server {
     use pingora::server::configuration::ServerConf;
     let conf = ServerConf {
         threads: state.cfg.threads.max(1),
@@ -442,21 +517,30 @@ pub fn build_server(state: Arc<ProxyState>, sync: Option<sync::SyncConfig>, admi
 
     let mut http = pingora::proxy::http_proxy_service_with_name(
         &server.configuration,
-        AmbiProxy { state: state.clone() },
+        AmbiProxy {
+            state: state.clone(),
+        },
         "ambideploy-proxy",
     );
     http.add_tcp(&state.cfg.http_listen.to_string());
     server.add_service(http);
 
-    let bg = BackgroundTasks { state: state.clone(), sync, admin_socket };
-    server.add_service(pingora::services::background::background_service("ambideploy-proxy-tasks", bg));
+    let bg = BackgroundTasks {
+        state: state.clone(),
+        sync,
+        admin,
+    };
+    server.add_service(pingora::services::background::background_service(
+        "ambideploy-proxy-tasks",
+        bg,
+    ));
     server
 }
 
 struct BackgroundTasks {
     state: Arc<ProxyState>,
     sync: Option<sync::SyncConfig>,
-    admin_socket: Option<std::path::PathBuf>,
+    admin: Option<(std::path::PathBuf, String)>,
 }
 
 #[async_trait]
@@ -471,8 +555,8 @@ impl pingora::services::background::BackgroundService for BackgroundTasks {
         if let Some(s) = self.sync.clone() {
             tasks.spawn(sync::run(s, self.state.clone()));
         }
-        if let Some(p) = self.admin_socket.clone() {
-            tasks.spawn(admin::serve(p, self.state.clone()));
+        if let Some((p, t)) = self.admin.clone() {
+            tasks.spawn(admin::serve(p, self.state.clone(), t));
         }
         let _ = shutdown.changed().await;
         tasks.abort_all();
@@ -488,8 +572,16 @@ mod tests {
         let n = IpNet::parse("10.0.0.0/8").unwrap();
         assert!(n.contains("10.1.2.3".parse().unwrap()));
         assert!(!n.contains("11.0.0.1".parse().unwrap()));
-        assert!(IpNet::parse("1.2.3.4").unwrap().contains("1.2.3.4".parse().unwrap()));
-        assert!(IpNet::parse("fd00::/8").unwrap().contains("fd12::1".parse().unwrap()));
+        assert!(
+            IpNet::parse("1.2.3.4")
+                .unwrap()
+                .contains("1.2.3.4".parse().unwrap())
+        );
+        assert!(
+            IpNet::parse("fd00::/8")
+                .unwrap()
+                .contains("fd12::1".parse().unwrap())
+        );
         assert!(IpNet::parse("10.0.0.0/33").is_none());
         assert!(IpNet::parse("nope").is_none());
     }
@@ -498,13 +590,19 @@ mod tests {
     fn host_extraction() {
         let mut r = RequestHeader::build("GET", b"/", None).unwrap();
         r.insert_header("host", "App.Example.com:8080").unwrap();
-        assert_eq!(request_host(&r).unwrap().as_deref(), Some("app.example.com"));
+        assert_eq!(
+            request_host(&r).unwrap().as_deref(),
+            Some("app.example.com")
+        );
         r.append_header("host", "evil.com").unwrap();
         assert!(request_host(&r).is_err());
         let mut r = RequestHeader::build("GET", b"/", None).unwrap();
         r.set_uri(http::Uri::from_static("http://a.example.com/x"));
         assert_eq!(request_host(&r).unwrap().as_deref(), Some("a.example.com"));
         r.insert_header("host", "b.example.com").unwrap();
-        assert!(request_host(&r).is_err(), "absolute-form authority must match Host");
+        assert!(
+            request_host(&r).is_err(),
+            "absolute-form authority must match Host"
+        );
     }
 }

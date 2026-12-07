@@ -18,7 +18,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use ambideploy_core::worker_api::{PullRequest, RunRequest, StopRequest, LogsResponse, WorkerError};
+use ambideploy_core::worker_api::{
+    LogsResponse, PullRequest, RunRequest, StopRequest, WorkerError,
+};
 
 use crate::docker::{DockerOps, WorkerOpError};
 
@@ -35,7 +37,13 @@ impl IntoResponse for WorkerOpError {
             WorkerOpError::Invalid(_) => StatusCode::BAD_REQUEST,
             WorkerOpError::Docker(_) => StatusCode::BAD_GATEWAY,
         };
-        (code, Json(WorkerError { error: self.to_string() })).into_response()
+        (
+            code,
+            Json(WorkerError {
+                error: self.to_string(),
+            }),
+        )
+            .into_response()
     }
 }
 
@@ -50,7 +58,13 @@ async fn auth(State(st): State<WorkerState>, req: Request, next: Next) -> Respon
             t.len() == st.token.len() && bool::from(t.as_bytes().ct_eq(st.token.as_bytes()))
         });
     if !ok {
-        return (StatusCode::UNAUTHORIZED, Json(WorkerError { error: "unauthorized".into() })).into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(WorkerError {
+                error: "unauthorized".into(),
+            }),
+        )
+            .into_response();
     }
     next.run(req).await
 }

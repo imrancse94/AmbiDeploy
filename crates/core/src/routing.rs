@@ -205,7 +205,12 @@ fn build_schedule(weights: &[u32], policy: LbPolicy) -> Vec<usize> {
     if policy == LbPolicy::RoundRobin {
         return (0..weights.len()).collect();
     }
-    let g = weights.iter().copied().filter(|w| *w > 0).fold(0, gcd).max(1);
+    let g = weights
+        .iter()
+        .copied()
+        .filter(|w| *w > 0)
+        .fold(0, gcd)
+        .max(1);
     let reduced: Vec<u32> = weights.iter().map(|w| w / g).collect();
     // Interleave so that heavy upstreams are spread across the cycle.
     let max = reduced.iter().copied().max().unwrap_or(0);
@@ -242,7 +247,10 @@ impl RoutingTable {
 
         for route in &snapshot.routes {
             if !ids.insert(route.id.as_str()) {
-                return Err(CoreError::RouteConflict(format!("duplicate route id {}", route.id)));
+                return Err(CoreError::RouteConflict(format!(
+                    "duplicate route id {}",
+                    route.id
+                )));
             }
             if !route.enabled {
                 continue;
@@ -264,11 +272,16 @@ impl RoutingTable {
             let mut weights = Vec::with_capacity(route.upstreams.len());
             for up in &route.upstreams {
                 let ip: IpAddr = up.host.parse().map_err(|_| {
-                    CoreError::InvalidUpstream(format!("upstream host '{}' must be an IP address", up.host))
+                    CoreError::InvalidUpstream(format!(
+                        "upstream host '{}' must be an IP address",
+                        up.host
+                    ))
                 })?;
                 validate_upstream_ip(ip, policy)?;
                 if up.port == 0 {
-                    return Err(CoreError::InvalidUpstream("upstream port cannot be 0".into()));
+                    return Err(CoreError::InvalidUpstream(
+                        "upstream port cannot be 0".into(),
+                    ));
                 }
                 if up.weight > MAX_WEIGHT {
                     return Err(CoreError::InvalidUpstream(format!(
@@ -394,7 +407,11 @@ mod tests {
             application_id: None,
             upstreams: ups
                 .iter()
-                .map(|(h, p, w)| UpstreamConfig { host: (*h).into(), port: *p, weight: *w })
+                .map(|(h, p, w)| UpstreamConfig {
+                    host: (*h).into(),
+                    port: *p,
+                    weight: *w,
+                })
                 .collect(),
             lb_policy: LbPolicy::WeightedRoundRobin,
             ssl_enabled: false,
@@ -426,8 +443,14 @@ mod tests {
         assert_eq!(t.lookup("app.example.com", "/").unwrap().config.id, "a");
         assert_eq!(t.lookup("app.example.com", "/apix").unwrap().config.id, "a");
         assert_eq!(t.lookup("app.example.com", "/api").unwrap().config.id, "b");
-        assert_eq!(t.lookup("app.example.com", "/api/v1/x").unwrap().config.id, "b");
-        assert_eq!(t.lookup("app.example.com", "/api/v2/x").unwrap().config.id, "c");
+        assert_eq!(
+            t.lookup("app.example.com", "/api/v1/x").unwrap().config.id,
+            "b"
+        );
+        assert_eq!(
+            t.lookup("app.example.com", "/api/v2/x").unwrap().config.id,
+            "c"
+        );
         assert!(t.lookup("other.example.com", "/").is_none());
     }
 
@@ -462,17 +485,34 @@ mod tests {
 
     #[test]
     fn unsafe_upstreams_are_rejected() {
-        for host in ["169.254.169.254", "0.0.0.0", "224.0.0.1", "example.com", "fe80::1", "::ffff:127.0.0.1"] {
+        for host in [
+            "169.254.169.254",
+            "0.0.0.0",
+            "224.0.0.1",
+            "example.com",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
             let r = RoutingTable::build(
                 &snap(vec![route("a", "a.example.com", "/", &[(host, 80, 1)])]),
                 UpstreamPolicy::default(),
             );
             assert!(r.is_err(), "{host} must be rejected");
         }
-        let no_loop = UpstreamPolicy { allow_loopback: false };
+        let no_loop = UpstreamPolicy {
+            allow_loopback: false,
+        };
         assert!(
-            RoutingTable::build(&snap(vec![route("a", "a.example.com", "/", &[("127.0.0.1", 80, 1)])]), no_loop)
-                .is_err()
+            RoutingTable::build(
+                &snap(vec![route(
+                    "a",
+                    "a.example.com",
+                    "/",
+                    &[("127.0.0.1", 80, 1)]
+                )]),
+                no_loop
+            )
+            .is_err()
         );
     }
 
@@ -480,7 +520,12 @@ mod tests {
     fn invalid_update_keeps_last_known_good() {
         let shared = SharedRoutingTable::new(UpstreamPolicy::default());
         shared
-            .apply(&snap(vec![route("a", "a.example.com", "/", &[("10.0.0.1", 80, 1)])]))
+            .apply(&snap(vec![route(
+                "a",
+                "a.example.com",
+                "/",
+                &[("10.0.0.1", 80, 1)],
+            )]))
             .unwrap();
         let bad = RouteSnapshot {
             version: 2,
@@ -498,7 +543,11 @@ mod tests {
                 "a",
                 "a.example.com",
                 "/",
-                &[("10.0.0.1", 80, 300), ("10.0.0.2", 80, 100), ("10.0.0.3", 80, 0)],
+                &[
+                    ("10.0.0.1", 80, 300),
+                    ("10.0.0.2", 80, 100),
+                    ("10.0.0.3", 80, 0),
+                ],
             )]),
             UpstreamPolicy::default(),
         )
@@ -506,7 +555,9 @@ mod tests {
         let r = t.lookup("a.example.com", "/").unwrap();
         let mut counts = HashMap::new();
         for _ in 0..400 {
-            *counts.entry(r.select_upstream(|_| true).unwrap()).or_insert(0) += 1;
+            *counts
+                .entry(r.select_upstream(|_| true).unwrap())
+                .or_insert(0) += 1;
         }
         assert_eq!(counts[&"10.0.0.1:80".parse().unwrap()], 300);
         assert_eq!(counts[&"10.0.0.2:80".parse().unwrap()], 100);
@@ -523,7 +574,12 @@ mod tests {
     fn concurrent_reads_during_updates() {
         let shared = SharedRoutingTable::new(UpstreamPolicy::default());
         shared
-            .apply(&snap(vec![route("a", "a.example.com", "/", &[("10.0.0.1", 80, 1)])]))
+            .apply(&snap(vec![route(
+                "a",
+                "a.example.com",
+                "/",
+                &[("10.0.0.1", 80, 1)],
+            )]))
             .unwrap();
         std::thread::scope(|s| {
             for _ in 0..4 {

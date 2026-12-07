@@ -26,12 +26,26 @@ macro_rules! page_html {
     };
 }
 
+pub const MAINTENANCE: &str = page_html!(
+    "Under maintenance",
+    "This application is temporarily down for maintenance. Please try again shortly."
+);
 
-pub const MAINTENANCE: &str = page_html!("Under maintenance", "This application is temporarily down for maintenance. Please try again shortly.");
-
-const PAGE_404: &str = page_html!("Site not found", "No application is configured for this address.");
-const PAGE_413: &str = page_html!("Request too large", "The request body exceeds the allowed size.");
+const PAGE_404: &str = page_html!(
+    "Site not found",
+    "No application is configured for this address."
+);
+const PAGE_413: &str = page_html!(
+    "Request too large",
+    "The request body exceeds the allowed size."
+);
 const PAGE_502: &str = page_html!("Bad gateway", "The application did not respond correctly.");
-const PAGE_503: &str = page_html!("Service unavailable", "The application is currently unavailable. Please try again shortly.");
-const PAGE_504: &str = page_html!("Gateway timeout", "The application took too long to respond.");
+const PAGE_503: &str = page_html!(
+    "Service unavailable",
+    "The application is currently unavailable. Please try again shortly."
+);
+const PAGE_504: &str = page_html!(
+    "Gateway timeout",
+    "The application took too long to respond."
+);
 const PAGE_GENERIC: &str = page_html!("Request failed", "The request could not be completed.");

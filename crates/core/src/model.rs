@@ -73,7 +73,10 @@ impl DeploymentStatus {
     }
 
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Success | Self::Failed | Self::Cancelled | Self::RolledBack)
+        matches!(
+            self,
+            Self::Success | Self::Failed | Self::Cancelled | Self::RolledBack
+        )
     }
 
     fn rank(self) -> u8 {
@@ -120,7 +123,9 @@ impl std::fmt::Display for DeploymentStatus {
 pub fn validate_resource_name(name: &str) -> Result<(), CoreError> {
     let ok = !name.is_empty()
         && name.len() <= 48
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !name.starts_with('-')
         && !name.ends_with('-');
     if ok {
@@ -150,7 +155,11 @@ pub fn validate_image_ref(image: &str) -> Result<(), CoreError> {
         let Some(hex) = d.strip_prefix("sha256:") else {
             return err("only sha256 digests are supported");
         };
-        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        if hex.len() != 64
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
             return err("digest must be sha256:<64 lowercase hex>");
         }
     }
@@ -171,18 +180,24 @@ pub fn validate_image_ref(image: &str) -> Result<(), CoreError> {
 pub fn validate_env_key(key: &str) -> Result<(), CoreError> {
     let mut bytes = key.bytes();
     let ok = key.len() <= 128
-        && bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
     if ok {
         Ok(())
     } else {
-        Err(CoreError::InvalidEnv(format!("'{key}' is not a valid variable name")))
+        Err(CoreError::InvalidEnv(format!(
+            "'{key}' is not a valid variable name"
+        )))
     }
 }
 
 pub fn validate_env_value(value: &str) -> Result<(), CoreError> {
     if value.len() > 32 * 1024 || value.contains('\0') {
-        return Err(CoreError::InvalidEnv("value too long or contains NUL".into()));
+        return Err(CoreError::InvalidEnv(
+            "value too long or contains NUL".into(),
+        ));
     }
     Ok(())
 }
@@ -226,7 +241,15 @@ mod tests {
         ] {
             assert!(validate_image_ref(ok).is_ok(), "{ok}");
         }
-        for bad in ["", "-v", "nginx;rm -rf /", "a b", "nginx@md5:abc", "a//b", "nginx:"] {
+        for bad in [
+            "",
+            "-v",
+            "nginx;rm -rf /",
+            "a b",
+            "nginx@md5:abc",
+            "a//b",
+            "nginx:",
+        ] {
             assert!(validate_image_ref(bad).is_err(), "{bad}");
         }
     }

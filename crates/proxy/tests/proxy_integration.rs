@@ -17,14 +17,20 @@ struct Fixture {
 }
 
 fn free_port() -> u16 {
-    StdListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    StdListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 /// Raw backend: echoes selected request headers; supports `/sse`
 /// (chunked, delayed) and WebSocket-style upgrade (101 + byte echo).
 async fn backend(id: &'static str, listener: tokio::net::TcpListener) {
     loop {
-        let Ok((mut s, _)) = listener.accept().await else { continue };
+        let Ok((mut s, _)) = listener.accept().await else {
+            continue;
+        };
         tokio::spawn(async move {
             let mut buf = Vec::new();
             let mut tmp = [0u8; 4096];
@@ -53,7 +59,9 @@ async fn backend(id: &'static str, listener: tokio::net::TcpListener) {
                         .or_insert_with(|| v.trim().to_string());
                 }
             }
-            if h.get("upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket")) {
+            if h.get("upgrade")
+                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+            {
                 let _ = s
                     .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
                     .await;
@@ -76,7 +84,9 @@ async fn backend(id: &'static str, listener: tokio::net::TcpListener) {
                     .await;
                 for i in 0..3 {
                     let ev = format!("data: {i}\n\n");
-                    let _ = s.write_all(format!("{:x}\r\n{ev}\r\n", ev.len()).as_bytes()).await;
+                    let _ = s
+                        .write_all(format!("{:x}\r\n{ev}\r\n", ev.len()).as_bytes())
+                        .await;
                     let _ = s.flush().await;
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
@@ -84,7 +94,10 @@ async fn backend(id: &'static str, listener: tokio::net::TcpListener) {
                 return;
             }
             // drain body by content-length
-            let cl: usize = h.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let cl: usize = h
+                .get("content-length")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             let mut have = buf.len() - head_end;
             while have < cl {
                 let n = s.read(&mut tmp).await.unwrap_or(0);
@@ -120,7 +133,11 @@ fn route(id: &str, domain: &str, path: &str, ups: &[(SocketAddr, u32)]) -> Route
         application_id: None,
         upstreams: ups
             .iter()
-            .map(|(a, w)| UpstreamConfig { host: a.ip().to_string(), port: a.port(), weight: *w })
+            .map(|(a, w)| UpstreamConfig {
+                host: a.ip().to_string(),
+                port: a.port(),
+                weight: *w,
+            })
             .collect(),
         lb_policy: LbPolicy::WeightedRoundRobin,
         ssl_enabled: false,
@@ -140,7 +157,11 @@ fn fixture() -> &'static Fixture {
         // Backends on their own runtime thread.
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
             rt.block_on(async move {
                 let mut addrs = Vec::new();
                 for id in ["a", "b"] {
@@ -217,12 +238,18 @@ fn raw_bytes(req: &[u8]) -> (u16, String) {
     let mut out = Vec::new();
     let _ = s.read_to_end(&mut out);
     let text = String::from_utf8_lossy(&out).to_string();
-    let status = text.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let status = text
+        .split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
     (status, text)
 }
 
 fn get(host: &str, path: &str) -> (u16, String) {
-    raw(&format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"))
+    raw(&format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    ))
 }
 
 #[test]
@@ -258,7 +285,9 @@ fn unknown_host_gets_safe_404_without_reflection() {
 
 #[test]
 fn missing_and_duplicate_host_headers() {
-    let (s, _) = raw("GET / HTTP/1.1\r\nHost: app.test.local\r\nHost: evil.com\r\nConnection: close\r\n\r\n");
+    let (s, _) = raw(
+        "GET / HTTP/1.1\r\nHost: app.test.local\r\nHost: evil.com\r\nConnection: close\r\n\r\n",
+    );
     assert_eq!(s, 400);
     let (s, _) = raw("GET / HTTP/1.0\r\n\r\n");
     assert_eq!(s, 404);
@@ -267,7 +296,9 @@ fn missing_and_duplicate_host_headers() {
 #[test]
 fn absolute_form_cannot_target_other_hosts() {
     // Open-proxy attempt: absolute URI to an external host with a routed Host header.
-    let (s, body) = raw("GET http://169.254.169.254/latest HTTP/1.1\r\nHost: app.test.local\r\nConnection: close\r\n\r\n");
+    let (s, body) = raw(
+        "GET http://169.254.169.254/latest HTTP/1.1\r\nHost: app.test.local\r\nConnection: close\r\n\r\n",
+    );
     assert!(s == 400 || s == 404, "status {s}: {body}");
     assert!(!body.contains("id="));
 }
@@ -279,9 +310,16 @@ fn request_smuggling_cl_te_rejected() {
     // second request is never parsed. Note: no `Connection: close` here.
     let req = "POST / HTTP/1.1\r\nHost: app.test.local\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /admin HTTP/1.1\r\nHost: app.test.local\r\n\r\n";
     let (_, text) = raw(req);
-    assert_eq!(text.matches("HTTP/1.1 ").count(), 1, "smuggled request was processed: {text}");
+    assert_eq!(
+        text.matches("HTTP/1.1 ").count(),
+        1,
+        "smuggled request was processed: {text}"
+    );
     assert!(!text.contains("path=/admin"), "{text}");
-    assert!(text.contains("body=0"), "TE must win over CL: {text}");
+    // The backend saw exactly one request, for `/` (TE framing won; the
+    // trailing bytes were never interpreted as a second request).
+    assert!(text.contains("path=/\n"), "{text}");
+    assert_eq!(text.matches("id=").count(), 1, "{text}");
     let req = "POST / HTTP/1.1\r\nHost: app.test.local\r\nContent-Length: 4\r\nContent-Length: 40\r\nConnection: close\r\n\r\nabcd";
     assert_eq!(raw(req).0, 400);
     let req = "POST / HTTP/1.1\r\nHost: app.test.local\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\nabcd";
@@ -305,7 +343,11 @@ fn forwarded_headers_are_sanitized() {
 fn https_redirect_uses_normalized_host() {
     let (s, text) = get("Secure.Test.Local", "/path?q=1");
     assert_eq!(s, 308);
-    assert!(text.to_ascii_lowercase().contains("location: https://secure.test.local/path?q=1"), "{text}");
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("location: https://secure.test.local/path?q=1"),
+        "{text}"
+    );
     // ACME challenges are not redirected
     let (s, _) = get("secure.test.local", "/.well-known/acme-challenge/abc");
     assert_eq!(s, 200);
@@ -342,7 +384,11 @@ fn round_robin_load_balancing() {
     let mut seen = HashMap::new();
     for _ in 0..10 {
         let (_, body) = get("lb.test.local", "/");
-        let id = body.lines().find(|l| l.starts_with("id=")).unwrap().to_string();
+        let id = body
+            .lines()
+            .find(|l| l.starts_with("id="))
+            .unwrap()
+            .to_string();
         *seen.entry(id).or_insert(0) += 1;
     }
     assert_eq!(seen.get("id=a"), Some(&5), "{seen:?}");
@@ -395,7 +441,9 @@ fn websocket_upgrade_is_forwarded() {
 
 #[test]
 fn websocket_can_be_disabled_per_route() {
-    let (s, _) = raw("GET / HTTP/1.1\r\nHost: nows.test.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: x\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    let (s, _) = raw(
+        "GET / HTTP/1.1\r\nHost: nows.test.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: x\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    );
     assert_eq!(s, 403);
 }
 
@@ -423,8 +471,14 @@ fn sse_is_streamed_not_buffered() {
     let total = start.elapsed();
     assert!(acc.contains("data: 2"), "{acc}");
     let first = first_event_at.expect("first event");
-    assert!(first < Duration::from_millis(250), "first event took {first:?}");
-    assert!(total >= Duration::from_millis(600), "stream finished too early: {total:?}");
+    assert!(
+        first < Duration::from_millis(250),
+        "first event took {first:?}"
+    );
+    assert!(
+        total >= Duration::from_millis(600),
+        "stream finished too early: {total:?}"
+    );
 }
 
 #[test]

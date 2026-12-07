@@ -80,6 +80,9 @@ pub struct ProxyConfig {
     /// Unix socket on core that serves route snapshots to the proxy.
     #[serde(default = "default_routes_socket")]
     pub routes_socket: PathBuf,
+    /// Proxy admin socket (metrics/status), readable by core only.
+    #[serde(default = "default_proxy_admin_socket")]
+    pub admin_socket: PathBuf,
     /// Default request body limit (bytes) when a route sets none.
     #[serde(default = "default_body_limit")]
     pub max_body_bytes: u64,
@@ -122,6 +125,9 @@ fn default_docker_socket() -> PathBuf {
 }
 fn default_routes_socket() -> PathBuf {
     PathBuf::from("/run/ambideploy/routes.sock")
+}
+fn default_proxy_admin_socket() -> PathBuf {
+    PathBuf::from("/run/ambideploy/proxy.sock")
 }
 fn default_true() -> bool {
     true
@@ -179,6 +185,7 @@ impl Default for ProxyConfig {
             http_listen: default_http_listen(),
             https_listen: default_https_listen(),
             routes_socket: default_routes_socket(),
+            admin_socket: default_proxy_admin_socket(),
             max_body_bytes: default_body_limit(),
             upstream_connect_timeout_ms: default_connect_timeout(),
             upstream_read_timeout_ms: default_read_timeout(),
@@ -236,6 +243,10 @@ impl Config {
     pub fn backups_dir(&self) -> PathBuf {
         self.base_dir.join("backups")
     }
+    /// Proxy-owned state (last-known-good route cache).
+    pub fn proxy_state_dir(&self) -> PathBuf {
+        self.base_dir.join("proxy")
+    }
     pub fn logs_dir(&self) -> PathBuf {
         self.base_dir.join("logs")
     }
@@ -262,7 +273,10 @@ mod tests {
         let c = Config::default();
         let parsed: Config = toml::from_str(&c.to_toml()).unwrap();
         assert_eq!(c, parsed);
-        assert_eq!(c.database_path(), PathBuf::from("/opt/ambideploy/data/ambideploy.db"));
+        assert_eq!(
+            c.database_path(),
+            PathBuf::from("/opt/ambideploy/data/ambideploy.db")
+        );
         assert!(c.core.listen.ip().is_loopback());
     }
 

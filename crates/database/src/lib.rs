@@ -33,7 +33,9 @@ impl DbError {
     /// Map SQLite UNIQUE/FK violations to a domain-level conflict.
     pub fn from_write(e: sqlx::Error, what: &str) -> Self {
         if let sqlx::Error::Database(db) = &e
-            && (db.is_unique_violation() || db.is_foreign_key_violation() || db.is_check_violation())
+            && (db.is_unique_violation()
+                || db.is_foreign_key_violation()
+                || db.is_check_violation())
         {
             return Self::Conflict(format!("{what}: {}", db.message()));
         }
@@ -86,7 +88,10 @@ impl Db {
     /// Consistent online snapshot using `VACUUM INTO` (safe while running).
     pub async fn backup_to(&self, dest: &Path) -> Result<()> {
         let dest = dest.to_string_lossy().to_string();
-        sqlx::query("VACUUM INTO ?").bind(dest).execute(&self.pool).await?;
+        sqlx::query("VACUUM INTO ?")
+            .bind(dest)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 }

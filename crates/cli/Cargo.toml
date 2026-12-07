@@ -3,9 +3,28 @@ name = "ambideploy"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "ambideploy"
 path = "src/main.rs"
 
 [dependencies]
+ambideploy-core = { workspace = true, features = ["ipc"] }
+ambideploy-database.workspace = true
+ambideploy-security.workspace = true
+ambideploy-proxy.workspace = true
+ambideploy-worker.workspace = true
+ambideploy-api.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true
+sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
+libc = "0.2"
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util.workspace = true
+bytes = "1"

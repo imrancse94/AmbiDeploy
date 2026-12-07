@@ -6,12 +6,13 @@ use std::collections::HashMap;
 use bollard::Docker;
 use bollard::auth::DockerCredentials;
 use bollard::models::{
-    ContainerCreateBody, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkCreateRequest, NetworkingConfig,
-    PortBinding, RestartPolicy, RestartPolicyNameEnum,
+    ContainerCreateBody, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkCreateRequest,
+    NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{
-    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions, ListContainersOptionsBuilder,
-    LogsOptionsBuilder, RemoveContainerOptionsBuilder, StopContainerOptionsBuilder,
+    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions,
+    ListContainersOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
+    StopContainerOptionsBuilder,
 };
 use futures_util::StreamExt;
 
@@ -46,7 +47,9 @@ impl std::error::Error for WorkerOpError {}
 impl From<bollard::errors::Error> for WorkerOpError {
     fn from(e: bollard::errors::Error) -> Self {
         match e {
-            bollard::errors::Error::DockerResponseServerError { status_code: 404, .. } => Self::NotFound,
+            bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            } => Self::NotFound,
             other => Self::Docker(other.to_string()),
         }
     }
@@ -74,8 +77,15 @@ fn split_image(image: &str) -> (String, Option<String>) {
 
 impl DockerOps {
     pub fn connect(socket: &std::path::Path, upstream_mode: UpstreamMode) -> OpResult<Self> {
-        let docker = Docker::connect_with_unix(&socket.to_string_lossy(), 120, bollard::API_DEFAULT_VERSION)?;
-        Ok(Self { docker, upstream_mode })
+        let docker = Docker::connect_with_unix(
+            &socket.to_string_lossy(),
+            120,
+            bollard::API_DEFAULT_VERSION,
+        )?;
+        Ok(Self {
+            docker,
+            upstream_mode,
+        })
     }
 
     /// Negotiate the API version with the daemon.
@@ -99,7 +109,24 @@ impl DockerOps {
     }
 
     pub async fn pull(&self, req: &PullRequest) -> OpResult<PullResponse> {
-        ambideploy_core::model::validate_image_ref(&req.image).map_err(|e| WorkerOpError::Invalid(e.to_string()))?;
+        ambideploy_core::model::validate_image_ref(&req.image)
+            .map_err(|e| WorkerOpError::Invalid(e.to_string()))?;
+        // Local image ids (used for rollbacks of never-pushed images) are not
+        // pullable; just verify the image is present.
+        if req.image.starts_with("sha256:") {
+            let inspect = self
+                .docker
+                .inspect_image(
+                    &req.image,
+                    None::<bollard::query_parameters::InspectImageOptions>,
+                )
+                .await?;
+            return Ok(PullResponse {
+                image_id: inspect.id.unwrap_or_default(),
+                repo_digest: None,
+                log: vec!["using local image (no pull)".into()],
+            });
+        }
         let (from_image, tag) = split_image(&req.image);
         let mut b = CreateImageOptionsBuilder::default().from_image(&from_image);
         if let Some(t) = &tag {
@@ -115,7 +142,13 @@ impl DockerOps {
         let mut log = Vec::new();
         let mut last_status: HashMap<String, String> = HashMap::new();
         while let Some(item) = stream.next().await {
-            let info = item?;
+            let info = item.map_err(|e| match WorkerOpError::from(e) {
+                WorkerOpError::NotFound => WorkerOpError::Invalid(format!(
+                    "image {} was not found in the registry, or access was denied",
+                    req.image
+                )),
+                other => other,
+            })?;
             if let Some(err) = info.error_detail.and_then(|d| d.message) {
                 return Err(WorkerOpError::Docker(err));
             }
@@ -131,7 +164,13 @@ impl DockerOps {
                 }
             }
         }
-        let inspect = self.docker.inspect_image(&req.image, None::<bollard::query_parameters::InspectImageOptions>).await?;
+        let inspect = self
+            .docker
+            .inspect_image(
+                &req.image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await?;
         let image_id = inspect.id.unwrap_or_default();
         let repo_digest = inspect
             .repo_digests
@@ -139,13 +178,28 @@ impl DockerOps {
             .into_iter()
             .find(|d| d.starts_with(&format!("{}@", from_image.split('@').next().unwrap_or(""))))
             .or_else(|| req.image.contains('@').then(|| req.image.clone()));
-        Ok(PullResponse { image_id, repo_digest, log })
+        Ok(PullResponse {
+            image_id,
+            repo_digest,
+            log,
+        })
     }
 
     async fn ensure_network(&self, name: &str, project_id: &str) -> OpResult<()> {
-        match self.docker.inspect_network(name, None::<bollard::query_parameters::InspectNetworkOptions>).await {
+        match self
+            .docker
+            .inspect_network(
+                name,
+                None::<bollard::query_parameters::InspectNetworkOptions>,
+            )
+            .await
+        {
             Ok(n) => {
-                let owned = n.labels.as_ref().and_then(|l| l.get(OWNER_LABEL)).is_some_and(|v| v == "true");
+                let owned = n
+                    .labels
+                    .as_ref()
+                    .and_then(|l| l.get(OWNER_LABEL))
+                    .is_some_and(|v| v == "true");
                 if !owned {
                     return Err(WorkerOpError::Invalid(format!(
                         "network {name} exists but is not managed by AmbiDeploy"
@@ -153,7 +207,9 @@ impl DockerOps {
                 }
                 Ok(())
             }
-            Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => {
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => {
                 let labels = HashMap::from([
                     (OWNER_LABEL.to_string(), "true".to_string()),
                     (PROJECT_LABEL.to_string(), project_id.to_string()),
@@ -175,7 +231,8 @@ impl DockerOps {
     /// Create and start a container. Idempotent: if a managed container with
     /// the deterministic name already exists it is replaced.
     pub async fn run(&self, req: &RunRequest) -> OpResult<RunResponse> {
-        req.validate().map_err(|e| WorkerOpError::Invalid(e.to_string()))?;
+        req.validate()
+            .map_err(|e| WorkerOpError::Invalid(e.to_string()))?;
         let name = req.container_name();
         let network = req.network_name();
         self.ensure_network(&network, &req.project_id).await?;
@@ -201,7 +258,10 @@ impl DockerOps {
         let port_bindings = match self.upstream_mode {
             UpstreamMode::HostLoopback => Some(HashMap::from([(
                 port_key.clone(),
-                Some(vec![PortBinding { host_ip: Some("127.0.0.1".into()), host_port: Some(String::new()) }]),
+                Some(vec![PortBinding {
+                    host_ip: Some("127.0.0.1".into()),
+                    host_port: Some(String::new()),
+                }]),
             )])),
             UpstreamMode::ContainerIp => None,
         };
@@ -212,7 +272,10 @@ impl DockerOps {
             init: Some(true),
             privileged: Some(false),
             security_opt: Some(vec!["no-new-privileges:true".into()]),
-            restart_policy: Some(RestartPolicy { name: Some(restart), maximum_retry_count: None }),
+            restart_policy: Some(RestartPolicy {
+                name: Some(restart),
+                maximum_retry_count: None,
+            }),
             network_mode: Some(network.clone()),
             port_bindings,
             log_config: Some(HostConfigLogConfig {
@@ -233,20 +296,36 @@ impl DockerOps {
             networking_config: Some(NetworkingConfig {
                 endpoints_config: Some(HashMap::from([(
                     network.clone(),
-                    EndpointSettings { aliases: Some(vec![req.app_name.clone()]), ..Default::default() },
+                    EndpointSettings {
+                        aliases: Some(vec![req.app_name.clone()]),
+                        ..Default::default()
+                    },
                 )])),
             }),
             ..Default::default()
         };
         let created = self
             .docker
-            .create_container(Some(CreateContainerOptionsBuilder::default().name(&name).build()), body)
+            .create_container(
+                Some(CreateContainerOptionsBuilder::default().name(&name).build()),
+                body,
+            )
             .await?;
-        if let Err(e) = self.docker.start_container(&created.id, None::<bollard::query_parameters::StartContainerOptions>).await {
+        if let Err(e) = self
+            .docker
+            .start_container(
+                &created.id,
+                None::<bollard::query_parameters::StartContainerOptions>,
+            )
+            .await
+        {
             let _ = self.remove(&created.id).await;
             return Err(e.into());
         }
-        let inspect = self.docker.inspect_container(&created.id, None::<InspectContainerOptions>).await?;
+        let inspect = self
+            .docker
+            .inspect_container(&created.id, None::<InspectContainerOptions>)
+            .await?;
         let settings = inspect.network_settings.unwrap_or_default();
         let (host, port) = match self.upstream_mode {
             UpstreamMode::ContainerIp => {
@@ -256,7 +335,9 @@ impl DockerOps {
                     .and_then(|n| n.get(&network))
                     .and_then(|e| e.ip_address.clone())
                     .filter(|ip| !ip.is_empty())
-                    .ok_or_else(|| WorkerOpError::Docker("container has no IP on its project network".into()))?;
+                    .ok_or_else(|| {
+                        WorkerOpError::Docker("container has no IP on its project network".into())
+                    })?;
                 (ip, req.internal_port)
             }
             UpstreamMode::HostLoopback => {
@@ -265,25 +346,44 @@ impl DockerOps {
                     .as_ref()
                     .and_then(|p| p.get(&port_key))
                     .and_then(|b| b.as_ref())
-                    .and_then(|b| b.iter().find_map(|pb| pb.host_port.as_ref()?.parse::<u16>().ok()))
+                    .and_then(|b| {
+                        b.iter()
+                            .find_map(|pb| pb.host_port.as_ref()?.parse::<u16>().ok())
+                    })
                     .ok_or_else(|| WorkerOpError::Docker("no host port was published".into()))?;
                 ("127.0.0.1".to_string(), port)
             }
         };
-        Ok(RunResponse { container_id: created.id, container_name: name, upstream_host: host, upstream_port: port })
+        Ok(RunResponse {
+            container_id: created.id,
+            container_name: name,
+            upstream_host: host,
+            upstream_port: port,
+        })
     }
 
     /// Inspect by id or name, failing with NotFound unless AmbiDeploy owns it.
     pub async fn inspect_managed(&self, id: &str) -> OpResult<ContainerStatus> {
-        let c = self.docker.inspect_container(id, None::<InspectContainerOptions>).await?;
-        let labels = c.config.as_ref().and_then(|c| c.labels.clone()).unwrap_or_default();
+        let c = self
+            .docker
+            .inspect_container(id, None::<InspectContainerOptions>)
+            .await?;
+        let labels = c
+            .config
+            .as_ref()
+            .and_then(|c| c.labels.clone())
+            .unwrap_or_default();
         if labels.get(OWNER_LABEL).map(String::as_str) != Some("true") {
             return Err(WorkerOpError::NotFound);
         }
         let state = c.state.unwrap_or_default();
         Ok(ContainerStatus {
             id: c.id.unwrap_or_default(),
-            name: c.name.unwrap_or_default().trim_start_matches('/').to_string(),
+            name: c
+                .name
+                .unwrap_or_default()
+                .trim_start_matches('/')
+                .to_string(),
             image: c.config.and_then(|c| c.image).unwrap_or_default(),
             state: state.status.map(|s| s.to_string()).unwrap_or_default(),
             running: state.running.unwrap_or(false),
@@ -311,7 +411,12 @@ impl DockerOps {
                 let labels = c.labels.unwrap_or_default();
                 ContainerStatus {
                     id: c.id.unwrap_or_default(),
-                    name: c.names.and_then(|n| n.into_iter().next()).unwrap_or_default().trim_start_matches('/').to_string(),
+                    name: c
+                        .names
+                        .and_then(|n| n.into_iter().next())
+                        .unwrap_or_default()
+                        .trim_start_matches('/')
+                        .to_string(),
                     image: c.image.unwrap_or_default(),
                     running: c.state.as_ref().is_some_and(|s| s.to_string() == "running"),
                     state: c.state.map(|s| s.to_string()).unwrap_or_default(),
@@ -327,18 +432,25 @@ impl DockerOps {
 
     pub async fn stop(&self, id: &str, timeout_secs: u32) -> OpResult<()> {
         let c = self.inspect_managed(id).await?;
-        let opts = StopContainerOptionsBuilder::default().t(timeout_secs.min(600) as i32).build();
+        let opts = StopContainerOptionsBuilder::default()
+            .t(timeout_secs.min(600) as i32)
+            .build();
         match self.docker.stop_container(&c.id, Some(opts)).await {
             Ok(_) => Ok(()),
             // 304: already stopped
-            Err(bollard::errors::Error::DockerResponseServerError { status_code: 304, .. }) => Ok(()),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 304, ..
+            }) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
 
     pub async fn remove(&self, id: &str) -> OpResult<()> {
         let c = self.inspect_managed(id).await?;
-        let opts = RemoveContainerOptionsBuilder::default().force(true).v(false).build();
+        let opts = RemoveContainerOptionsBuilder::default()
+            .force(true)
+            .v(false)
+            .build();
         self.docker.remove_container(&c.id, Some(opts)).await?;
         Ok(())
     }
@@ -368,10 +480,22 @@ mod tests {
 
     #[test]
     fn image_split() {
-        assert_eq!(split_image("nginx"), ("nginx".into(), Some("latest".into())));
-        assert_eq!(split_image("nginx:1.27"), ("nginx".into(), Some("1.27".into())));
-        assert_eq!(split_image("localhost:5000/app"), ("localhost:5000/app".into(), Some("latest".into())));
-        assert_eq!(split_image("localhost:5000/app:v1"), ("localhost:5000/app".into(), Some("v1".into())));
+        assert_eq!(
+            split_image("nginx"),
+            ("nginx".into(), Some("latest".into()))
+        );
+        assert_eq!(
+            split_image("nginx:1.27"),
+            ("nginx".into(), Some("1.27".into()))
+        );
+        assert_eq!(
+            split_image("localhost:5000/app"),
+            ("localhost:5000/app".into(), Some("latest".into()))
+        );
+        assert_eq!(
+            split_image("localhost:5000/app:v1"),
+            ("localhost:5000/app".into(), Some("v1".into()))
+        );
         assert_eq!(split_image("a/b@sha256:00"), ("a/b@sha256:00".into(), None));
     }
 }

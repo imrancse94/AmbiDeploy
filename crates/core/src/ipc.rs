@@ -72,7 +72,10 @@ pub async fn request(
         let req = req
             .body(Full::new(Bytes::from(body.unwrap_or_default())))
             .map_err(|e| IpcError::Http(e.to_string()))?;
-        let resp = sender.send_request(req).await.map_err(|e| IpcError::Http(e.to_string()))?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| IpcError::Http(e.to_string()))?;
         let status = resp.status().as_u16();
         let body = Limited::new(resp.into_body(), MAX_IPC_RESPONSE)
             .collect()
@@ -81,10 +84,44 @@ pub async fn request(
             .to_bytes();
         Ok(IpcResponse { status, body })
     };
-    tokio::time::timeout(timeout, fut).await.map_err(|_| IpcError::Timeout)?
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| IpcError::Timeout)?
 }
 
 /// Read a token file, trimming whitespace.
 pub fn read_token(path: &Path) -> std::io::Result<String> {
     Ok(std::fs::read_to_string(path)?.trim().to_string())
+}
+
+/// Active health probe. With `path`: HTTP/1.1 GET, healthy on 2xx/3xx.
+/// Without: TCP connect succeeds.
+pub async fn http_probe(
+    addr: std::net::SocketAddr,
+    host: &str,
+    path: Option<&str>,
+    timeout: Duration,
+) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let fut = async {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.ok()?;
+        let Some(path) = path else { return Some(true) };
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: AmbiDeploy-HealthCheck/1\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.ok()?;
+        let mut buf = [0u8; 64];
+        let mut n = 0;
+        while n < 12 {
+            let r = stream.read(&mut buf[n..]).await.ok()?;
+            if r == 0 {
+                break;
+            }
+            n += r;
+        }
+        let line = std::str::from_utf8(&buf[..n]).ok()?;
+        let code: u16 = line.split_whitespace().nth(1)?.parse().ok()?;
+        Some((200..400).contains(&code))
+    };
+    matches!(tokio::time::timeout(timeout, fut).await, Ok(Some(true)))
 }

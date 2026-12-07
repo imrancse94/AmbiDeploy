@@ -1,0 +1,487 @@
+//! REST API under `/api/v1`. Responses: `{"data": ...}` on success,
+//! `{"error": {"code", "message"}}` on failure.
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::auth::{self, ApiUser, ClientIp};
+use crate::error::{ApiError, ApiResult};
+use crate::service::{self, AppInput, DomainInput, EnvInput, ProjectInput};
+use crate::state::AppState;
+
+fn ok<T: Serialize>(v: T) -> Json<Value> {
+    Json(json!({ "data": v }))
+}
+
+#[derive(Deserialize)]
+struct LoginInput {
+    username: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct Page {
+    #[serde(default = "default_limit")]
+    limit: i64,
+    app_id: Option<String>,
+    project_id: Option<String>,
+}
+
+fn default_limit() -> i64 {
+    50
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    #[serde(default)]
+    after: i64,
+    #[serde(default = "log_limit")]
+    limit: i64,
+}
+
+fn log_limit() -> i64 {
+    500
+}
+
+#[derive(Deserialize)]
+struct TokenInput {
+    name: String,
+    #[serde(default)]
+    expires_in_days: Option<i64>,
+}
+
+async fn login(
+    State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(i): Json<LoginInput>,
+) -> ApiResult<Response> {
+    if !auth::same_origin(&headers) {
+        return Err(ApiError::Forbidden);
+    }
+    let user = auth::login(&st, &i.username, &i.password, ip).await?;
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+    let (cookie, csrf) = auth::create_session(&st, &user, ip, ua).await?;
+    let _ = st
+        .db
+        .audit(
+            Some(&user.id),
+            "auth.login",
+            None,
+            ip.map(|i| i.to_string()).as_deref(),
+            None,
+        )
+        .await;
+    Ok((
+        [(header::SET_COOKIE, cookie)],
+        ok(json!({ "user": user, "csrf_token": csrf })),
+    )
+        .into_response())
+}
+
+async fn logout(State(st): State<AppState>, ApiUser(u): ApiUser) -> ApiResult<Response> {
+    if let Some(h) = &u.session_hash {
+        st.db.delete_session(h).await?;
+    }
+    Ok((
+        [(header::SET_COOKIE, auth::clear_cookie(st.secure_cookies))],
+        StatusCode::NO_CONTENT,
+    )
+        .into_response())
+}
+
+async fn me(ApiUser(u): ApiUser) -> Json<Value> {
+    ok(json!({ "user": u.user, "csrf_token": if u.via_token { None } else { Some(u.csrf) } }))
+}
+
+async fn create_token(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Json(i): Json<TokenInput>,
+) -> ApiResult<Json<Value>> {
+    let name = i.name.trim();
+    if name.is_empty() || name.len() > 64 {
+        return Err(ApiError::BadRequest(
+            "token name must be 1-64 characters".into(),
+        ));
+    }
+    let token = format!("ambi_{}", ambideploy_security::random_token(32));
+    let expires = i
+        .expires_in_days
+        .filter(|d| *d > 0)
+        .map(|d| ambideploy_database::now() + d.min(3650) * 86400);
+    let id = st
+        .db
+        .create_api_token(
+            &u.user.id,
+            name,
+            &ambideploy_security::sha256_hex(token.as_bytes()),
+            expires,
+        )
+        .await?;
+    let _ = st
+        .db
+        .audit(
+            Some(&u.user.id),
+            "token.create",
+            Some(&id),
+            u.ip_string().as_deref(),
+            None,
+        )
+        .await;
+    // Shown once; only the hash is stored.
+    Ok(ok(
+        json!({ "id": id, "token": token, "expires_at": expires }),
+    ))
+}
+
+async fn list_projects(State(st): State<AppState>, ApiUser(_): ApiUser) -> ApiResult<Json<Value>> {
+    Ok(ok(st.db.list_projects().await?))
+}
+
+async fn create_project(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Json(i): Json<ProjectInput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    Ok((
+        StatusCode::CREATED,
+        ok(service::create_project(&st, &u, i).await?),
+    ))
+}
+
+async fn delete_project(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    service::delete_project(&st, &u, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_apps(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+    Query(p): Query<Page>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(st.db.list_applications(p.project_id.as_deref()).await?))
+}
+
+async fn create_app(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Json(i): Json<AppInput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    Ok((
+        StatusCode::CREATED,
+        ok(service::create_app(&st, &u, i).await?),
+    ))
+}
+
+async fn get_app(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(st
+        .db
+        .get_application(&id)
+        .await?
+        .ok_or(ApiError::NotFound)?))
+}
+
+async fn update_app(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+    Json(i): Json<AppInput>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(service::update_app(&st, &u, &id, i).await?))
+}
+
+async fn delete_app(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    service::delete_app(&st, &u, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_env(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    st.db
+        .get_application(&id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let vars: Vec<Value> = service::list_env(&st, &id)
+        .await?
+        .into_iter()
+        .map(|(k, secret, v)| json!({ "key": k, "secret": secret, "value": v }))
+        .collect();
+    Ok(ok(vars))
+}
+
+async fn set_env(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+    Json(i): Json<EnvInput>,
+) -> ApiResult<StatusCode> {
+    service::set_env(&st, &u, &id, i).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_env(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path((id, key)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    service::delete_env(&st, &u, &id, &key).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_domains(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+    Query(p): Query<Page>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(st.db.list_domains(p.app_id.as_deref()).await?))
+}
+
+async fn app_domains(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(st.db.list_domains(Some(&id)).await?))
+}
+
+async fn add_domain(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+    Json(i): Json<DomainInput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    Ok((
+        StatusCode::CREATED,
+        ok(service::add_domain(&st, &u, &id, i).await?),
+    ))
+}
+
+async fn delete_domain(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    service::delete_domain(&st, &u, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn deploy(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    Ok((
+        StatusCode::ACCEPTED,
+        ok(service::deploy(&st, &u, &id, "api").await?),
+    ))
+}
+
+async fn list_deployments(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+    Query(p): Query<Page>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(st
+        .db
+        .list_deployments(p.app_id.as_deref(), p.limit.clamp(1, 500))
+        .await?))
+}
+
+async fn get_deployment(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let d = st.db.get_deployment(&id).await?.ok_or(ApiError::NotFound)?;
+    let containers = st.db.list_containers(&id).await?;
+    Ok(ok(json!({ "deployment": d, "containers": containers })))
+}
+
+async fn deployment_logs(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+    Path(id): Path<String>,
+    Query(q): Query<LogQuery>,
+) -> ApiResult<Json<Value>> {
+    st.db.get_deployment(&id).await?.ok_or(ApiError::NotFound)?;
+    Ok(ok(st
+        .db
+        .deployment_logs_after(&id, q.after.max(0), q.limit.clamp(1, 5000))
+        .await?))
+}
+
+async fn cancel(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    service::cancel(&st, &u, &id).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn rollback(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    Ok((
+        StatusCode::ACCEPTED,
+        ok(service::rollback(&st, &u, &id).await?),
+    ))
+}
+
+async fn containers(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+    Query(p): Query<Page>,
+) -> ApiResult<Json<Value>> {
+    let list = st
+        .worker
+        .list(p.app_id.as_deref())
+        .await
+        .map_err(|e| ApiError::Unavailable(e.to_string()))?;
+    Ok(ok(list))
+}
+
+async fn container_logs(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let lines = st
+        .worker
+        .logs(&id, 200)
+        .await
+        .map_err(|e| ApiError::Unavailable(e.to_string()))?;
+    Ok(ok(lines))
+}
+
+async fn proxy_routes(State(st): State<AppState>, ApiUser(_): ApiUser) -> ApiResult<Json<Value>> {
+    Ok(ok(st.db.latest_route_snapshot().await?))
+}
+
+async fn proxy_status(State(st): State<AppState>, ApiUser(_): ApiUser) -> ApiResult<Json<Value>> {
+    let status = crate::internal::proxy_get(&st, "/status")
+        .await
+        .ok_or_else(|| ApiError::Unavailable("proxy unreachable".into()))?;
+    let v: Value = serde_json::from_str(&status).map_err(|e| ApiError::Internal(e.to_string()))?;
+    Ok(ok(v))
+}
+
+async fn proxy_reload(State(st): State<AppState>, ApiUser(u): ApiUser) -> ApiResult<Json<Value>> {
+    u.require_admin()?;
+    let v = st.publish_routes().await?;
+    Ok(ok(json!({ "version": v })))
+}
+
+async fn system(State(st): State<AppState>, ApiUser(_): ApiUser) -> ApiResult<Json<Value>> {
+    let host = crate::monitor::snapshot();
+    let docker = st.worker.system().await.ok();
+    Ok(ok(json!({
+        "version": ambideploy_core::VERSION,
+        "host": {
+            "cpu_percent": host.cpu_pct, "memory_used": host.mem_used, "memory_total": host.mem_total,
+            "disk_used": host.disk_used, "disk_total": host.disk_total,
+            "load": [host.load.0, host.load.1, host.load.2], "uptime_secs": host.uptime_secs,
+        },
+        "docker": docker,
+    })))
+}
+
+async fn audit(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Query(p): Query<Page>,
+) -> ApiResult<Json<Value>> {
+    u.require_admin()?;
+    Ok(ok(st.db.list_audit(p.limit.clamp(1, 1000)).await?))
+}
+
+async fn health(State(st): State<AppState>) -> Response {
+    let db = sqlx_ping(&st).await;
+    let code = if db {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, Json(json!({ "status": if db { "ok" } else { "degraded" }, "database": db, "version": ambideploy_core::VERSION }))).into_response()
+}
+
+async fn sqlx_ping(st: &AppState) -> bool {
+    st.db.get_setting("schema").await.is_ok()
+}
+
+async fn metrics(State(st): State<AppState>, ApiUser(u): ApiUser) -> ApiResult<Response> {
+    u.require_admin()?;
+    let mut out = String::new();
+    let h = crate::monitor::snapshot();
+    out.push_str(&format!(
+        "# TYPE ambideploy_host_cpu_percent gauge\nambideploy_host_cpu_percent {}\n# TYPE ambideploy_host_memory_used_bytes gauge\nambideploy_host_memory_used_bytes {}\n# TYPE ambideploy_host_memory_total_bytes gauge\nambideploy_host_memory_total_bytes {}\n# TYPE ambideploy_host_disk_used_bytes gauge\nambideploy_host_disk_used_bytes {}\n",
+        h.cpu_pct, h.mem_used, h.mem_total, h.disk_used
+    ));
+    if let Some(p) = crate::internal::proxy_get(&st, "/metrics").await {
+        out.push_str(&p);
+    }
+    Ok(([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], out).into_response())
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/health", get(health))
+        .route("/auth/login", post(login))
+        .route("/auth/logout", post(logout))
+        .route("/auth/me", get(me))
+        .route("/tokens", post(create_token))
+        .route("/projects", get(list_projects).post(create_project))
+        .route("/projects/{id}", delete(delete_project))
+        .route("/applications", get(list_apps).post(create_app))
+        .route(
+            "/applications/{id}",
+            get(get_app).put(update_app).delete(delete_app),
+        )
+        .route("/applications/{id}/env", get(list_env).post(set_env))
+        .route("/applications/{id}/env/{key}", delete(delete_env))
+        .route(
+            "/applications/{id}/domains",
+            get(app_domains).post(add_domain),
+        )
+        .route("/applications/{id}/deploy", post(deploy))
+        .route("/domains", get(list_domains))
+        .route("/domains/{id}", delete(delete_domain))
+        .route("/deployments", get(list_deployments))
+        .route("/deployments/{id}", get(get_deployment))
+        .route("/deployments/{id}/logs", get(deployment_logs))
+        .route("/deployments/{id}/cancel", post(cancel))
+        .route("/deployments/{id}/rollback", post(rollback))
+        .route("/containers", get(containers))
+        .route("/containers/{id}/logs", get(container_logs))
+        .route("/proxy/routes", get(proxy_routes))
+        .route("/proxy/status", get(proxy_status))
+        .route("/proxy/reload", post(proxy_reload))
+        .route("/system", get(system))
+        .route("/metrics", get(metrics))
+        .route("/audit", get(audit))
+}

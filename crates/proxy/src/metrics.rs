@@ -35,7 +35,8 @@ impl Metrics {
             }
         }
         self.latency_count.fetch_add(1, Relaxed);
-        self.latency_sum_us.fetch_add(elapsed.as_micros() as u64, Relaxed);
+        self.latency_sum_us
+            .fetch_add(elapsed.as_micros() as u64, Relaxed);
     }
 
     pub fn render(&self, routes: usize, unhealthy: usize) -> String {
@@ -43,18 +44,71 @@ impl Metrics {
         let c = |s: &mut String, name: &str, help: &str, kind: &str, v: String| {
             let _ = writeln!(s, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {v}");
         };
-        c(&mut s, "ambideploy_proxy_requests_total", "Requests received.", "counter", self.requests_total.load(Relaxed).to_string());
-        c(&mut s, "ambideploy_proxy_active_requests", "In-flight requests.", "gauge", self.active_requests.load(Relaxed).to_string());
-        let _ = writeln!(s, "# HELP ambideploy_proxy_responses_total Responses by status class.\n# TYPE ambideploy_proxy_responses_total counter");
+        c(
+            &mut s,
+            "ambideploy_proxy_requests_total",
+            "Requests received.",
+            "counter",
+            self.requests_total.load(Relaxed).to_string(),
+        );
+        c(
+            &mut s,
+            "ambideploy_proxy_active_requests",
+            "In-flight requests.",
+            "gauge",
+            self.active_requests.load(Relaxed).to_string(),
+        );
+        let _ = writeln!(
+            s,
+            "# HELP ambideploy_proxy_responses_total Responses by status class.\n# TYPE ambideploy_proxy_responses_total counter"
+        );
         for (i, v) in self.status_class.iter().enumerate() {
-            let _ = writeln!(s, "ambideploy_proxy_responses_total{{class=\"{}xx\"}} {}", i + 1, v.load(Relaxed));
+            let _ = writeln!(
+                s,
+                "ambideploy_proxy_responses_total{{class=\"{}xx\"}} {}",
+                i + 1,
+                v.load(Relaxed)
+            );
         }
-        c(&mut s, "ambideploy_proxy_no_route_total", "Requests for unknown hosts.", "counter", self.no_route_total.load(Relaxed).to_string());
-        c(&mut s, "ambideploy_proxy_upstream_connect_failures_total", "Upstream connection failures.", "counter", self.upstream_connect_failures.load(Relaxed).to_string());
-        c(&mut s, "ambideploy_proxy_no_healthy_upstream_total", "Requests answered 503 because no upstream was healthy.", "counter", self.no_healthy_upstream_total.load(Relaxed).to_string());
-        c(&mut s, "ambideploy_proxy_body_too_large_total", "Requests rejected with 413.", "counter", self.body_too_large_total.load(Relaxed).to_string());
-        c(&mut s, "ambideploy_proxy_redirects_total", "HTTP to HTTPS redirects.", "counter", self.redirects_total.load(Relaxed).to_string());
-        let _ = writeln!(s, "# HELP ambideploy_proxy_request_duration_seconds Request latency.\n# TYPE ambideploy_proxy_request_duration_seconds histogram");
+        c(
+            &mut s,
+            "ambideploy_proxy_no_route_total",
+            "Requests for unknown hosts.",
+            "counter",
+            self.no_route_total.load(Relaxed).to_string(),
+        );
+        c(
+            &mut s,
+            "ambideploy_proxy_upstream_connect_failures_total",
+            "Upstream connection failures.",
+            "counter",
+            self.upstream_connect_failures.load(Relaxed).to_string(),
+        );
+        c(
+            &mut s,
+            "ambideploy_proxy_no_healthy_upstream_total",
+            "Requests answered 503 because no upstream was healthy.",
+            "counter",
+            self.no_healthy_upstream_total.load(Relaxed).to_string(),
+        );
+        c(
+            &mut s,
+            "ambideploy_proxy_body_too_large_total",
+            "Requests rejected with 413.",
+            "counter",
+            self.body_too_large_total.load(Relaxed).to_string(),
+        );
+        c(
+            &mut s,
+            "ambideploy_proxy_redirects_total",
+            "HTTP to HTTPS redirects.",
+            "counter",
+            self.redirects_total.load(Relaxed).to_string(),
+        );
+        let _ = writeln!(
+            s,
+            "# HELP ambideploy_proxy_request_duration_seconds Request latency.\n# TYPE ambideploy_proxy_request_duration_seconds histogram"
+        );
         for (i, b) in BUCKETS_MS.iter().enumerate() {
             let _ = writeln!(
                 s,
@@ -64,13 +118,44 @@ impl Metrics {
             );
         }
         let count = self.latency_count.load(Relaxed);
-        let _ = writeln!(s, "ambideploy_proxy_request_duration_seconds_bucket{{le=\"+Inf\"}} {count}");
-        let _ = writeln!(s, "ambideploy_proxy_request_duration_seconds_sum {}", self.latency_sum_us.load(Relaxed) as f64 / 1e6);
+        let _ = writeln!(
+            s,
+            "ambideploy_proxy_request_duration_seconds_bucket{{le=\"+Inf\"}} {count}"
+        );
+        let _ = writeln!(
+            s,
+            "ambideploy_proxy_request_duration_seconds_sum {}",
+            self.latency_sum_us.load(Relaxed) as f64 / 1e6
+        );
         let _ = writeln!(s, "ambideploy_proxy_request_duration_seconds_count {count}");
-        c(&mut s, "ambideploy_proxy_route_version", "Active routing table version.", "gauge", self.route_version.load(Relaxed).to_string());
-        c(&mut s, "ambideploy_proxy_route_update_failures_total", "Rejected routing updates.", "counter", self.route_update_failures.load(Relaxed).to_string());
-        c(&mut s, "ambideploy_proxy_routes", "Active routes.", "gauge", routes.to_string());
-        c(&mut s, "ambideploy_proxy_unhealthy_upstreams", "Upstreams currently marked unhealthy.", "gauge", unhealthy.to_string());
+        c(
+            &mut s,
+            "ambideploy_proxy_route_version",
+            "Active routing table version.",
+            "gauge",
+            self.route_version.load(Relaxed).to_string(),
+        );
+        c(
+            &mut s,
+            "ambideploy_proxy_route_update_failures_total",
+            "Rejected routing updates.",
+            "counter",
+            self.route_update_failures.load(Relaxed).to_string(),
+        );
+        c(
+            &mut s,
+            "ambideploy_proxy_routes",
+            "Active routes.",
+            "gauge",
+            routes.to_string(),
+        );
+        c(
+            &mut s,
+            "ambideploy_proxy_unhealthy_upstreams",
+            "Upstreams currently marked unhealthy.",
+            "gauge",
+            unhealthy.to_string(),
+        );
         s
     }
 }

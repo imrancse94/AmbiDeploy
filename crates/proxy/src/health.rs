@@ -11,8 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 use ambideploy_core::routing::SharedRoutingTable;
 
@@ -86,39 +84,27 @@ impl HealthState {
         let mut f = self.failures.lock().unwrap_or_else(|p| p.into_inner());
         f.retain(|a, _| live.contains(a));
         if self.unhealthy.load().iter().any(|a| !live.contains(a)) {
-            self.unhealthy.rcu(|s| s.iter().filter(|a| live.contains(a)).copied().collect::<HashSet<_>>());
+            self.unhealthy.rcu(|s| {
+                s.iter()
+                    .filter(|a| live.contains(a))
+                    .copied()
+                    .collect::<HashSet<_>>()
+            });
         }
     }
 }
 
-/// One active probe. With a path: HTTP/1.1 GET, healthy on 2xx/3xx.
-/// Without: TCP connect.
+/// One active probe (shared implementation in `ambideploy_core::ipc`).
 pub async fn probe(addr: SocketAddr, host: &str, path: Option<&str>, timeout: Duration) -> bool {
-    let fut = async {
-        let mut stream = TcpStream::connect(addr).await.ok()?;
-        let Some(path) = path else { return Some(true) };
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: AmbiDeploy-HealthCheck/1\r\nConnection: close\r\n\r\n"
-        );
-        stream.write_all(req.as_bytes()).await.ok()?;
-        let mut buf = [0u8; 64];
-        let mut n = 0;
-        while n < 12 {
-            let r = stream.read(&mut buf[n..]).await.ok()?;
-            if r == 0 {
-                break;
-            }
-            n += r;
-        }
-        let line = std::str::from_utf8(&buf[..n]).ok()?;
-        let code: u16 = line.split_whitespace().nth(1)?.parse().ok()?;
-        Some((200..400).contains(&code))
-    };
-    matches!(tokio::time::timeout(timeout, fut).await, Ok(Some(true)))
+    ambideploy_core::ipc::http_probe(addr, host, path, timeout).await
 }
 
 /// Periodically probe every routed upstream.
-pub async fn run_active_checks(table: SharedRoutingTable, health: Arc<HealthState>, interval: Duration) {
+pub async fn run_active_checks(
+    table: SharedRoutingTable,
+    health: Arc<HealthState>,
+    interval: Duration,
+) {
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -151,13 +137,17 @@ pub async fn run_active_checks(table: SharedRoutingTable, health: Arc<HealthStat
             });
         }
         while set.join_next().await.is_some() {}
-        tracing::trace!(elapsed_ms = started.elapsed().as_millis() as u64, "health round done");
+        tracing::trace!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "health round done"
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn threshold_and_recovery() {
@@ -183,12 +173,22 @@ mod tests {
                 let (mut s, _) = l.accept().await.unwrap();
                 let mut b = [0u8; 512];
                 let _ = s.read(&mut b).await;
-                s.write_all(format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+                s.write_all(format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+                    .await
+                    .unwrap();
             }
         });
         assert!(probe(addr, "x", Some("/health"), Duration::from_secs(2)).await);
         assert!(!probe(addr, "x", Some("/health"), Duration::from_secs(2)).await);
         // closed port
-        assert!(!probe("127.0.0.1:1".parse().unwrap(), "x", None, Duration::from_secs(1)).await);
+        assert!(
+            !probe(
+                "127.0.0.1:1".parse().unwrap(),
+                "x",
+                None,
+                Duration::from_secs(1)
+            )
+            .await
+        );
     }
 }

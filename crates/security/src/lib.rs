@@ -51,7 +51,9 @@ pub fn hash_password(password: &str) -> Result<String, SecurityError> {
 /// Constant-time verification. Returns false for malformed hashes.
 pub fn verify_password(password: &str, phc: &str) -> bool {
     match PasswordHash::new(phc) {
-        Ok(parsed) => argon2().verify_password(password.as_bytes(), &parsed).is_ok(),
+        Ok(parsed) => argon2()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok(),
         Err(_) => false,
     }
 }
@@ -111,7 +113,8 @@ pub fn verify_hmac_sha256(secret: &[u8], body: &[u8], signature_header: &str) ->
 }
 
 pub fn sign_hmac_sha256(secret: &[u8], body: &[u8]) -> String {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("hmac accepts any key length");
+    let mut mac =
+        <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("hmac accepts any key length");
     mac.update(body);
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
 }
@@ -138,7 +141,10 @@ impl std::fmt::Debug for SecretBox {
 impl SecretBox {
     pub fn from_key(key: &[u8]) -> Result<Self, SecurityError> {
         if key.len() != KEY_LEN {
-            return Err(SecurityError::InvalidKey(format!("expected {KEY_LEN} bytes, got {}", key.len())));
+            return Err(SecurityError::InvalidKey(format!(
+                "expected {KEY_LEN} bytes, got {}",
+                key.len()
+            )));
         }
         Ok(Self {
             cipher: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key)),
@@ -174,7 +180,13 @@ impl SecretBox {
         let nonce = Aes256Gcm::generate_nonce(&mut AeadRng);
         let ct = self
             .cipher
-            .encrypt(&nonce, Payload { msg: plaintext, aad: aad.as_bytes() })
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext,
+                    aad: aad.as_bytes(),
+                },
+            )
             .map_err(|_| SecurityError::Encrypt)?;
         let mut out = Vec::with_capacity(1 + NONCE_LEN + ct.len());
         out.push(ENVELOPE_VERSION);
@@ -184,13 +196,21 @@ impl SecretBox {
     }
 
     pub fn decrypt(&self, envelope: &str, aad: &str) -> Result<Vec<u8>, SecurityError> {
-        let raw = URL_SAFE_NO_PAD.decode(envelope).map_err(|_| SecurityError::Decrypt)?;
+        let raw = URL_SAFE_NO_PAD
+            .decode(envelope)
+            .map_err(|_| SecurityError::Decrypt)?;
         if raw.len() < 1 + NONCE_LEN + 16 || raw[0] != ENVELOPE_VERSION {
             return Err(SecurityError::Decrypt);
         }
         let nonce = Nonce::from_slice(&raw[1..1 + NONCE_LEN]);
         self.cipher
-            .decrypt(nonce, Payload { msg: &raw[1 + NONCE_LEN..], aad: aad.as_bytes() })
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: &raw[1 + NONCE_LEN..],
+                    aad: aad.as_bytes(),
+                },
+            )
             .map_err(|_| SecurityError::Decrypt)
     }
 
@@ -202,7 +222,9 @@ impl SecretBox {
 /// Write a secret file atomically with mode 0600 (create-new semantics are
 /// left to the caller; this overwrites via rename).
 pub fn write_secret_file(path: &Path, data: &[u8]) -> Result<(), SecurityError> {
-    let dir = path.parent().ok_or_else(|| SecurityError::InvalidKey("no parent dir".into()))?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| SecurityError::InvalidKey("no parent dir".into()))?;
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".{}.tmp", random_token(6)));
     {
@@ -277,7 +299,10 @@ mod tests {
         let mut raw = URL_SAFE_NO_PAD.decode(&ct).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 1;
-        assert!(sb.decrypt(&URL_SAFE_NO_PAD.encode(raw), "env:app1:DB").is_err());
+        assert!(
+            sb.decrypt(&URL_SAFE_NO_PAD.encode(raw), "env:app1:DB")
+                .is_err()
+        );
         assert!(SecretBox::from_key(&[0u8; 16]).is_err());
     }
 
@@ -308,7 +333,10 @@ mod tests {
 
     #[test]
     fn redaction() {
-        let s = redact("pull https://user:tok@ghcr.io/x with key abcd1234", &["abcd1234"]);
+        let s = redact(
+            "pull https://user:tok@ghcr.io/x with key abcd1234",
+            &["abcd1234"],
+        );
         assert_eq!(s, "pull https://***@ghcr.io/x with key ***");
     }
 

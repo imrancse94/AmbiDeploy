@@ -3,5 +3,9 @@ name = "ambideploy-dashboard"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 
 [dependencies]
+leptos.workspace = true
+serde.workspace = true

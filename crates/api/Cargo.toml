@@ -3,5 +3,24 @@ name = "ambideploy-api"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 
 [dependencies]
+ambideploy-core = { workspace = true, features = ["ipc"] }
+ambideploy-database.workspace = true
+ambideploy-security.workspace = true
+ambideploy-dashboard.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+leptos.workspace = true
+sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
+thiserror.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+tower = { workspace = true }
+http-body-util.workspace = true

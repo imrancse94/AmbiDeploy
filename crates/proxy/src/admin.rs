@@ -14,7 +14,7 @@ use tokio::net::UnixListener;
 
 use crate::ProxyState;
 
-pub async fn serve(socket: PathBuf, state: Arc<ProxyState>) {
+pub async fn serve(socket: PathBuf, state: Arc<ProxyState>, token: String) {
     let _ = std::fs::remove_file(&socket);
     let listener = match UnixListener::bind(&socket) {
         Ok(l) => l,
@@ -28,9 +28,11 @@ pub async fn serve(socket: PathBuf, state: Arc<ProxyState>) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o660));
     }
-    let token = Arc::new(admin_token());
+    let token = Arc::new(Some(token).filter(|t| !t.is_empty()));
     loop {
-        let Ok((stream, _)) = listener.accept().await else { continue };
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
         let state = state.clone();
         let token = token.clone();
         tokio::spawn(async move {
@@ -46,11 +48,11 @@ pub async fn serve(socket: PathBuf, state: Arc<ProxyState>) {
     }
 }
 
-fn admin_token() -> Option<String> {
-    std::env::var("AMBIDEPLOY_PROXY_TOKEN").ok().filter(|t| !t.is_empty())
-}
-
-fn handle(req: Request<hyper::body::Incoming>, state: &ProxyState, token: &Option<String>) -> Response<Full<Bytes>> {
+fn handle(
+    req: Request<hyper::body::Incoming>,
+    state: &ProxyState,
+    token: &Option<String>,
+) -> Response<Full<Bytes>> {
     let authorized = match token {
         Some(t) => req
             .headers()
@@ -73,7 +75,11 @@ fn handle(req: Request<hyper::body::Incoming>, state: &ProxyState, token: &Optio
     let table = state.table.load();
     let unhealthy = state.health.unhealthy_set();
     match req.uri().path() {
-        "/metrics" => resp(200, "text/plain; version=0.0.4", state.metrics.render(table.len(), unhealthy.len())),
+        "/metrics" => resp(
+            200,
+            "text/plain; version=0.0.4",
+            state.metrics.render(table.len(), unhealthy.len()),
+        ),
         "/status" => {
             let routes: Vec<_> = table
                 .all_routes()
