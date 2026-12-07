@@ -7,6 +7,7 @@
 
 pub mod data;
 pub mod pages;
+pub mod routing;
 
 use leptos::prelude::*;
 

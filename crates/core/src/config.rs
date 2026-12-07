@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::routing::RateLimit;
+
 pub const DEFAULT_BASE_DIR: &str = "/opt/ambideploy";
 pub const DEFAULT_CONFIG_PATH: &str = "/opt/ambideploy/config/ambideploy.toml";
 pub const CONFIG_ENV: &str = "AMBIDEPLOY_CONFIG";
@@ -172,6 +174,99 @@ pub struct ProxyConfig {
     /// Worker threads for Pingora. Small by default for VPS use.
     #[serde(default = "default_proxy_threads")]
     pub threads: usize,
+    /// Clients (IP or CIDR) whose connections are closed on accept, before
+    /// the TLS handshake.
+    #[serde(default)]
+    pub deny_ips: Vec<String>,
+    /// New connections per second and burst allowed from one client address
+    /// (IPv6 per /64). Trusted proxies are exempt. `None` disables it.
+    #[serde(default = "default_connection_rate")]
+    pub connection_rate: Option<RateLimit>,
+    /// In-flight requests allowed per client address; 0 disables the limit.
+    #[serde(default = "default_max_requests_per_ip")]
+    pub max_requests_per_ip: u32,
+    /// Default per-client request rate for routes that set none.
+    #[serde(default)]
+    pub rate_limit: Option<RateLimit>,
+    /// Timeout for each read of a request body from the client (seconds).
+    #[serde(default = "default_client_read_timeout")]
+    pub client_read_timeout_secs: u64,
+    /// Timeout for each write of a response to the client (seconds).
+    #[serde(default = "default_client_write_timeout")]
+    pub client_write_timeout_secs: u64,
+    /// Directory with custom error pages: `404.html`, `502.html`,
+    /// `maintenance.html`, ... (at most 64 KiB each). Missing files use the
+    /// built-in pages.
+    #[serde(default)]
+    pub error_pages_dir: Option<PathBuf>,
+}
+
+fn default_connection_rate() -> Option<RateLimit> {
+    Some(RateLimit {
+        requests_per_second: 50,
+        burst: 100,
+    })
+}
+fn default_max_requests_per_ip() -> u32 {
+    256
+}
+fn default_client_read_timeout() -> u64 {
+    30
+}
+fn default_client_write_timeout() -> u64 {
+    60
+}
+
+/// `off`, `RATE` (burst twice the rate) or `RATE/BURST`.
+pub fn parse_rate(v: &str) -> Result<Option<RateLimit>, String> {
+    let v = v.trim();
+    if v.eq_ignore_ascii_case("off") || v == "0" {
+        return Ok(None);
+    }
+    let num = |s: &str| {
+        s.trim()
+            .parse::<u32>()
+            .map_err(|_| format!("expected off, RATE or RATE/BURST, got '{v}'"))
+    };
+    let r = match v.split_once('/') {
+        Some((r, b)) => RateLimit {
+            requests_per_second: num(r)?,
+            burst: num(b)?,
+        },
+        None => {
+            let r = num(v)?;
+            RateLimit {
+                requests_per_second: r,
+                burst: r.saturating_mul(2),
+            }
+        }
+    };
+    r.validate().map_err(|e| e.to_string())?;
+    Ok(Some(r))
+}
+
+impl ProxyConfig {
+    /// Refuse invalid networks and limits instead of silently ignoring them.
+    pub fn validate(&self) -> Result<(), String> {
+        for (field, list) in [
+            ("proxy.trusted_proxies", &self.trusted_proxies),
+            ("proxy.deny_ips", &self.deny_ips),
+        ] {
+            crate::routing::parse_ip_rules(list).map_err(|e| format!("{field}: {e}"))?;
+        }
+        for (field, r) in [
+            ("proxy.connection_rate", &self.connection_rate),
+            ("proxy.rate_limit", &self.rate_limit),
+        ] {
+            if let Some(r) = r {
+                r.validate().map_err(|e| format!("{field}: {e}"))?;
+            }
+        }
+        if self.client_read_timeout_secs == 0 || self.client_write_timeout_secs == 0 {
+            return Err("proxy client timeouts must be at least 1 second".into());
+        }
+        Ok(())
+    }
 }
 
 fn default_base_dir() -> PathBuf {
@@ -267,6 +362,13 @@ impl Default for ProxyConfig {
             health_check_interval_secs: default_health_interval(),
             health_check_failures: default_fail_threshold(),
             threads: default_proxy_threads(),
+            deny_ips: Vec::new(),
+            connection_rate: default_connection_rate(),
+            max_requests_per_ip: default_max_requests_per_ip(),
+            rate_limit: None,
+            client_read_timeout_secs: default_client_read_timeout(),
+            client_write_timeout_secs: default_client_write_timeout(),
+            error_pages_dir: None,
         }
     }
 }
@@ -297,6 +399,7 @@ impl Config {
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         cfg.apply_env(|k| std::env::var(k).ok())?;
+        cfg.proxy.validate()?;
         Ok(cfg)
     }
 
@@ -324,6 +427,32 @@ impl Config {
         }
         if let Some(v) = get("AMBIDEPLOY_ACME_ROOT_CA") {
             self.acme.root_ca = Some(PathBuf::from(v)).filter(|p| !p.as_os_str().is_empty());
+        }
+        let list = |v: String| -> Vec<String> {
+            v.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        if let Some(v) = get("AMBIDEPLOY_PROXY_TRUSTED_PROXIES") {
+            self.proxy.trusted_proxies = list(v);
+        }
+        if let Some(v) = get("AMBIDEPLOY_PROXY_DENY_IPS") {
+            self.proxy.deny_ips = list(v);
+        }
+        if let Some(v) = get("AMBIDEPLOY_PROXY_CONNECTION_RATE") {
+            self.proxy.connection_rate =
+                parse_rate(&v).map_err(|e| format!("AMBIDEPLOY_PROXY_CONNECTION_RATE: {e}"))?;
+        }
+        if let Some(v) = get("AMBIDEPLOY_PROXY_RATE_LIMIT") {
+            self.proxy.rate_limit =
+                parse_rate(&v).map_err(|e| format!("AMBIDEPLOY_PROXY_RATE_LIMIT: {e}"))?;
+        }
+        if let Some(v) = get("AMBIDEPLOY_PROXY_MAX_REQUESTS_PER_IP") {
+            self.proxy.max_requests_per_ip = v.trim().parse().map_err(|_| {
+                format!("AMBIDEPLOY_PROXY_MAX_REQUESTS_PER_IP: expected a number, got '{v}'")
+            })?;
         }
         if let Some(v) = get("AMBIDEPLOY_ACME_ENABLED") {
             self.acme.enabled = match v.as_str() {
@@ -424,6 +553,53 @@ mod tests {
         assert!(!c.acme.enabled && c.acme.directory == "staging");
         let bad = |k: &str| (k == "AMBIDEPLOY_ACME_ENABLED").then(|| "maybe".to_string());
         assert!(Config::default().apply_env(bad).is_err());
+    }
+
+    #[test]
+    fn proxy_limits_from_env_and_file() {
+        let env = |k: &str| match k {
+            "AMBIDEPLOY_PROXY_CONNECTION_RATE" => Some("off".to_string()),
+            "AMBIDEPLOY_PROXY_RATE_LIMIT" => Some("20/50".to_string()),
+            "AMBIDEPLOY_PROXY_MAX_REQUESTS_PER_IP" => Some("0".to_string()),
+            "AMBIDEPLOY_PROXY_TRUSTED_PROXIES" => Some("173.245.48.0/20, 10.0.0.1".to_string()),
+            _ => None,
+        };
+        let mut c = Config::default();
+        assert!(c.proxy.connection_rate.is_some());
+        c.apply_env(env).unwrap();
+        assert_eq!(c.proxy.connection_rate, None);
+        assert_eq!(
+            c.proxy.rate_limit,
+            Some(RateLimit {
+                requests_per_second: 20,
+                burst: 50
+            })
+        );
+        assert_eq!(c.proxy.max_requests_per_ip, 0);
+        assert_eq!(c.proxy.trusted_proxies.len(), 2);
+        c.proxy.validate().unwrap();
+        assert_eq!(parse_rate("10").unwrap().unwrap().burst, 20);
+        for bad in ["fast", "0/5", "5/0", "1/2/3"] {
+            assert!(parse_rate(bad).is_err(), "{bad}");
+        }
+
+        let mut c = Config::default();
+        c.proxy.trusted_proxies = vec!["10.0.0.0/99".into()];
+        assert!(c.proxy.validate().is_err());
+        let mut c = Config::default();
+        c.proxy.deny_ips = vec!["nope".into()];
+        assert!(c.proxy.validate().is_err());
+
+        // The defaults round-trip through TOML, and limits can be set there.
+        let c = Config::default();
+        let back: Config = toml::from_str(&c.to_toml()).unwrap();
+        assert_eq!(back.proxy, c.proxy);
+        let f: Config = toml::from_str(
+            "[proxy]\nmax_requests_per_ip = 64\nconnection_rate = { requests_per_second = 5, burst = 10 }\n",
+        )
+        .unwrap();
+        assert_eq!(f.proxy.max_requests_per_ip, 64);
+        assert_eq!(f.proxy.connection_rate.unwrap().burst, 10);
     }
 
     #[test]

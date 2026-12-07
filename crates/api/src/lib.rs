@@ -16,6 +16,7 @@ pub mod state;
 pub mod tls;
 pub mod ui;
 pub mod ui_data;
+pub mod ui_routing;
 pub mod webhook;
 pub mod worker_client;
 
@@ -73,6 +74,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .merge(ui::router())
         .merge(ui_data::router())
+        .merge(ui_routing::router())
         .nest("/api/v1", api_v1::router())
         .layer(middleware::from_fn(origin_guard))
         .layer(middleware::from_fn(security_headers))

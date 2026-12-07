@@ -107,6 +107,11 @@ impl AppState {
             enabled: true,
             maintenance: false,
             max_body_bytes: Some(5 * 1024 * 1024),
+            rate_limit: None,
+            ip_allow: Vec::new(),
+            ip_deny: Vec::new(),
+            request_headers: Default::default(),
+            response_headers: Default::default(),
         })
     }
 

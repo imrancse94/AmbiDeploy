@@ -16,6 +16,11 @@ pub struct Metrics {
     pub no_healthy_upstream_total: AtomicU64,
     pub body_too_large_total: AtomicU64,
     pub redirects_total: AtomicU64,
+    pub rate_limited_total: AtomicU64,
+    pub in_flight_limited_total: AtomicU64,
+    pub ip_denied_total: AtomicU64,
+    pub connections_denied_total: AtomicU64,
+    pub connections_rate_limited_total: AtomicU64,
     latency_buckets: [AtomicU64; BUCKETS_MS.len()],
     latency_count: AtomicU64,
     latency_sum_us: AtomicU64,
@@ -105,6 +110,35 @@ impl Metrics {
             "counter",
             self.redirects_total.load(Relaxed).to_string(),
         );
+        for (name, help, v) in [
+            (
+                "ambideploy_proxy_rate_limited_total",
+                "Requests answered 429 by a route or default rate limit.",
+                &self.rate_limited_total,
+            ),
+            (
+                "ambideploy_proxy_in_flight_limited_total",
+                "Requests answered 429 because the client had too many in flight.",
+                &self.in_flight_limited_total,
+            ),
+            (
+                "ambideploy_proxy_ip_denied_total",
+                "Requests answered 403 by a route IP rule.",
+                &self.ip_denied_total,
+            ),
+            (
+                "ambideploy_proxy_connections_denied_total",
+                "Connections closed on accept by the deny list.",
+                &self.connections_denied_total,
+            ),
+            (
+                "ambideploy_proxy_connections_rate_limited_total",
+                "Connections closed on accept by the connection rate limit.",
+                &self.connections_rate_limited_total,
+            ),
+        ] {
+            c(&mut s, name, help, "counter", v.load(Relaxed).to_string());
+        }
         let _ = writeln!(
             s,
             "# HELP ambideploy_proxy_request_duration_seconds Request latency.\n# TYPE ambideploy_proxy_request_duration_seconds histogram"

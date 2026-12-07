@@ -16,6 +16,8 @@ Rust, with its own reverse proxy built on [Cloudflare Pingora](https://github.co
 >   pasted Dockerfiles and Docker Compose
 > - GitHub and GitLab push webhooks, and signed deploy hooks for CI
 > - HTTP and HTTPS routing, authentication and the dashboard
+> - proxy limits: per-client connection, in-flight and request rates, IP
+>   allow and deny rules, header rules, custom error pages
 > - managed PostgreSQL, MySQL, MariaDB, Redis, Valkey and MongoDB, with
 >   encrypted scheduled backups, S3-compatible offsite copies and restore
 > - control-plane backup and restore (`ambideploy backup` / `restore`)
@@ -115,6 +117,7 @@ cargo deny check
 - [INSTALL.md](INSTALL.md): native and Docker Compose installation, upgrading, removal
 - [docs/deploying.md](docs/deploying.md): images, Git, Compose, webhooks, private registries, GitHub Actions
 - [docs/databases-and-backups.md](docs/databases-and-backups.md): managed databases, backups, offsite storage, restore and disaster recovery
+- [docs/proxy.md](docs/proxy.md): reverse proxy limits, IP rules, header rules, error pages
 - [ARCHITECTURE.md](ARCHITECTURE.md): components, security boundaries, routing and deployment design
 - [SECURITY.md](SECURITY.md): threat model, hardening and how to report vulnerabilities
 - [PROGRESS.md](PROGRESS.md): implemented features, pending work and measured benchmarks

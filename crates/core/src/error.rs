@@ -16,6 +16,8 @@ pub enum CoreError {
     InvalidImage(String),
     #[error("invalid environment variable: {0}")]
     InvalidEnv(String),
+    #[error("invalid route setting: {0}")]
+    InvalidRouteSetting(String),
     #[error("invalid source: {0}")]
     InvalidSource(String),
 }

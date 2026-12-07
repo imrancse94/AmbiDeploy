@@ -6,6 +6,7 @@ pub mod config;
 pub mod dbengine;
 pub mod domain;
 pub mod error;
+pub mod ipnet;
 pub mod model;
 pub mod routing;
 pub mod source;

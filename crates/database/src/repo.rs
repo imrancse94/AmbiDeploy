@@ -936,6 +936,15 @@ impl Db {
 // ---------------------------------------------------------------- domains & routes
 
 #[derive(Debug, Clone)]
+pub struct DomainSettings {
+    pub websocket_enabled: bool,
+    pub maintenance: bool,
+    pub priority: i64,
+    pub max_body_bytes: Option<i64>,
+    pub policy: ambideploy_core::routing::RoutePolicy,
+}
+
+#[derive(Debug, Clone)]
 pub struct NewDomain {
     pub app_id: String,
     pub domain: String,
@@ -1045,6 +1054,11 @@ impl Db {
                 enabled: d.enabled,
                 maintenance: d.maintenance,
                 max_body_bytes: d.max_body_bytes.map(|b| b as u64),
+                rate_limit: d.policy.rate_limit,
+                ip_allow: d.policy.ip_allow,
+                ip_deny: d.policy.ip_deny,
+                request_headers: d.policy.request_headers,
+                response_headers: d.policy.response_headers,
             });
         }
         Ok(routes)
@@ -1193,6 +1207,30 @@ impl Db {
             .execute(&self.pool)
             .await?
             .rows_affected();
+        if n == 0 {
+            Err(DbError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Update a domain's routing settings (everything except name, path and
+    /// TLS, which have their own operations).
+    pub async fn update_domain_settings(&self, id: &str, s: &DomainSettings) -> Result<()> {
+        let policy = serde_json::to_string(&s.policy)?;
+        let n = sqlx::query(
+            "UPDATE domains SET websocket_enabled = ?, maintenance = ?, priority = ?,
+                 max_body_bytes = ?, policy = ? WHERE id = ?",
+        )
+        .bind(s.websocket_enabled)
+        .bind(s.maintenance)
+        .bind(s.priority)
+        .bind(s.max_body_bytes)
+        .bind(policy)
+        .bind(id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
         if n == 0 {
             Err(DbError::NotFound)
         } else {

@@ -4,11 +4,14 @@
 //! * Never accepts client-chosen upstreams: the destination always comes
 //!   from the validated routing table.
 //! * Unknown hosts get a static 404; no healthy upstream gets a 503.
+//! * Per-client limits ([`limits`]): connection deny list and rate at
+//!   accept, in-flight requests, per-route request rates and IP rules.
 //! * The proxy has no Docker or database access. Routes arrive from the
 //!   control plane over an authenticated Unix socket ([`sync`]).
 
 pub mod admin;
 pub mod health;
+pub mod limits;
 pub mod metrics;
 pub mod pages;
 pub mod sync;
@@ -29,59 +32,18 @@ use pingora::upstreams::peer::HttpPeer;
 
 use ambideploy_core::config::ProxyConfig;
 use ambideploy_core::domain::normalize_request_host;
-use ambideploy_core::routing::{CompiledRoute, SharedRoutingTable, UpstreamPolicy};
+use ambideploy_core::routing::{CompiledRoute, HeaderRules, SharedRoutingTable, UpstreamPolicy};
 
 use crate::health::HealthState;
+use crate::limits::{InFlight, RateLimiter, scope_of};
 use crate::metrics::Metrics;
+use crate::pages::Pages;
 
 /// Max attempts (first try + retries on connect failure to other upstreams).
 const MAX_TRIES: usize = 3;
 const ACME_CHALLENGE_PREFIX: &str = "/.well-known/acme-challenge/";
 
-/// A trusted proxy network (CIDR).
-#[derive(Debug, Clone, Copy)]
-pub struct IpNet {
-    addr: IpAddr,
-    prefix: u8,
-}
-
-impl IpNet {
-    pub fn parse(s: &str) -> Option<Self> {
-        let (a, p) = match s.split_once('/') {
-            Some((a, p)) => (a, Some(p)),
-            None => (s, None),
-        };
-        let addr: IpAddr = a.trim().parse().ok()?;
-        let max = if addr.is_ipv4() { 32 } else { 128 };
-        let prefix = match p {
-            Some(p) => p.trim().parse::<u8>().ok().filter(|p| *p <= max)?,
-            None => max,
-        };
-        Some(Self { addr, prefix })
-    }
-
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        match (self.addr, ip) {
-            (IpAddr::V4(n), IpAddr::V4(i)) => {
-                let mask = if self.prefix == 0 {
-                    0
-                } else {
-                    u32::MAX << (32 - self.prefix)
-                };
-                (u32::from(n) & mask) == (u32::from(i) & mask)
-            }
-            (IpAddr::V6(n), IpAddr::V6(i)) => {
-                let mask = if self.prefix == 0 {
-                    0
-                } else {
-                    u128::MAX << (128 - self.prefix)
-                };
-                (u128::from(n) & mask) == (u128::from(i) & mask)
-            }
-            _ => false,
-        }
-    }
-}
+pub use ambideploy_core::ipnet::IpNet;
 
 pub struct ProxyState {
     pub table: SharedRoutingTable,
@@ -90,22 +52,33 @@ pub struct ProxyState {
     pub cfg: ProxyConfig,
     pub trusted: Vec<IpNet>,
     pub certs: Arc<tls::CertStore>,
+    pub pages: Pages,
+    pub limiter: RateLimiter,
+    pub in_flight: InFlight,
+}
+
+fn parse_nets(field: &str, list: &[String]) -> Vec<IpNet> {
+    list.iter()
+        .filter_map(|s| {
+            let n = IpNet::parse(s);
+            if n.is_none() {
+                // Config::load refuses these; only reachable when a caller
+                // builds the config by hand.
+                tracing::warn!(entry = %s, field, "ignoring invalid network");
+            }
+            n
+        })
+        .collect()
 }
 
 impl ProxyState {
     pub fn new(cfg: ProxyConfig) -> Arc<Self> {
-        let trusted = cfg
-            .trusted_proxies
-            .iter()
-            .filter_map(|s| {
-                let n = IpNet::parse(s);
-                if n.is_none() {
-                    tracing::warn!(entry = %s, "ignoring invalid trusted_proxies entry");
-                }
-                n
-            })
-            .collect();
+        let trusted = parse_nets("trusted_proxies", &cfg.trusted_proxies);
+        let pages = Pages::load(cfg.error_pages_dir.as_deref());
         Arc::new(Self {
+            pages,
+            limiter: RateLimiter::default(),
+            in_flight: InFlight::default(),
             table: SharedRoutingTable::new(UpstreamPolicy {
                 allow_loopback: cfg.allow_loopback_upstreams,
             }),
@@ -119,6 +92,33 @@ impl ProxyState {
 
     fn is_trusted(&self, ip: IpAddr) -> bool {
         self.trusted.iter().any(|n| n.contains(ip))
+    }
+
+    /// The client address used for limits, IP rules and logs: the peer, or
+    /// when the peer is a trusted proxy, the right-most `X-Forwarded-For`
+    /// entry that is not itself a trusted proxy. Entries left of it are
+    /// client-controlled and never used.
+    pub fn resolve_client(&self, peer: IpAddr, xff: Option<&str>) -> IpAddr {
+        if !self.is_trusted(peer) {
+            return peer;
+        }
+        let Some(xff) = xff else {
+            return peer;
+        };
+        let mut client = peer;
+        for entry in xff.rsplit(',') {
+            match entry.trim().parse::<IpAddr>() {
+                Ok(ip) => {
+                    client = ip;
+                    if !self.is_trusted(ip) {
+                        break;
+                    }
+                }
+                // Garbage: stop at the last trustworthy hop.
+                Err(_) => break,
+            }
+        }
+        client
     }
 }
 
@@ -135,7 +135,11 @@ pub struct Ctx {
     tried: Vec<SocketAddr>,
     body_limit: u64,
     body_seen: u64,
+    /// TCP peer address.
     client_ip: Option<IpAddr>,
+    /// Client after trusted-proxy resolution (limits, IP rules, logs).
+    real_ip: Option<IpAddr>,
+    in_flight: bool,
     tls: bool,
     counted_active: bool,
     status: u16,
@@ -165,17 +169,43 @@ fn request_host(req: &RequestHeader) -> Result<Option<String>, ()> {
     Ok(normalize_request_host(&raw))
 }
 
-async fn respond_html(session: &mut Session, status: u16, body: &'static str) -> Result<()> {
-    let mut resp = ResponseHeader::build(status, Some(4))?;
+async fn respond_html(
+    session: &mut Session,
+    status: u16,
+    body: Bytes,
+    retry_after: Option<u64>,
+) -> Result<()> {
+    let mut resp = ResponseHeader::build(status, Some(5))?;
     resp.insert_header("content-type", "text/html; charset=utf-8")?;
     resp.insert_header("content-length", body.len().to_string())?;
     resp.insert_header("cache-control", "no-store")?;
     resp.insert_header("x-content-type-options", "nosniff")?;
+    if let Some(s) = retry_after {
+        resp.insert_header("retry-after", s.to_string())?;
+    }
     session.set_keepalive(None);
     session.write_response_header(Box::new(resp), false).await?;
-    session
-        .write_response_body(Some(Bytes::from_static(body.as_bytes())), true)
-        .await?;
+    session.write_response_body(Some(body), true).await?;
+    Ok(())
+}
+
+fn apply_header_rules_req(h: &mut RequestHeader, rules: &HeaderRules) -> Result<()> {
+    for name in &rules.remove {
+        h.remove_header(name.as_str());
+    }
+    for r in &rules.set {
+        h.insert_header(r.name.clone(), r.value.as_str())?;
+    }
+    Ok(())
+}
+
+fn apply_header_rules_resp(h: &mut ResponseHeader, rules: &HeaderRules) -> Result<()> {
+    for name in &rules.remove {
+        h.remove_header(name.as_str());
+    }
+    for r in &rules.set {
+        h.insert_header(r.name.clone(), r.value.as_str())?;
+    }
     Ok(())
 }
 
@@ -196,15 +226,16 @@ fn is_tls(digest: Option<&Digest>) -> bool {
 }
 
 impl AmbiProxy {
-    async fn finish(
-        &self,
-        session: &mut Session,
-        ctx: &mut Ctx,
-        status: u16,
-        body: &'static str,
-    ) -> Result<bool> {
+    /// Answer with the error page for `status` and stop processing.
+    async fn finish(&self, session: &mut Session, ctx: &mut Ctx, status: u16) -> Result<bool> {
         ctx.status = status;
-        respond_html(session, status, body).await?;
+        respond_html(session, status, self.state.pages.page(status), None).await?;
+        Ok(true)
+    }
+
+    async fn too_many(&self, session: &mut Session, ctx: &mut Ctx, retry: u64) -> Result<bool> {
+        ctx.status = 429;
+        respond_html(session, 429, self.state.pages.page(429), Some(retry)).await?;
         Ok(true)
     }
 }
@@ -215,6 +246,27 @@ impl ProxyHttp for AmbiProxy {
 
     fn new_ctx(&self) -> Self::CTX {
         Ctx::default()
+    }
+
+    async fn early_request_filter(
+        &self,
+        session: &mut Session,
+        _ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        // Slow-client protection for request bodies and responses. Upgraded
+        // connections (WebSocket) may stay silent for long, so their reads
+        // are not timed; the upstream side still has its own timeouts.
+        let cfg = &self.state.cfg;
+        let read = if session.is_upgrade_req() {
+            None
+        } else {
+            Some(Duration::from_secs(cfg.client_read_timeout_secs.max(1)))
+        };
+        session.set_read_timeout(read);
+        session.set_write_timeout(Some(Duration::from_secs(
+            cfg.client_write_timeout_secs.max(1),
+        )));
+        Ok(())
     }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
@@ -245,6 +297,24 @@ impl ProxyHttp for AmbiProxy {
             return Ok(true);
         }
 
+        if let Some(peer) = ctx.client_ip {
+            let xff = session
+                .req_header()
+                .headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok());
+            let real = self.state.resolve_client(peer, xff);
+            ctx.real_ip = Some(real);
+            let max = self.state.cfg.max_requests_per_ip;
+            if max > 0 {
+                if !self.state.in_flight.acquire(real, max) {
+                    m.in_flight_limited_total.fetch_add(1, Relaxed);
+                    return self.too_many(session, ctx, 1).await;
+                }
+                ctx.in_flight = true;
+            }
+        }
+
         let req = session.req_header();
         // Request smuggling: Pingora's HTTP/1 parser rejects invalid framing
         // and, for CL+TE, drops CL and disables keep-alive (RFC 9112 6.3).
@@ -256,24 +326,41 @@ impl ProxyHttp for AmbiProxy {
             .count()
             > 1
         {
-            return self.finish(session, ctx, 400, pages::page(400)).await;
+            return self.finish(session, ctx, 400).await;
         }
         let host = match request_host(req) {
             Ok(Some(h)) => h,
             Ok(None) => {
                 m.no_route_total.fetch_add(1, Relaxed);
-                return self.finish(session, ctx, 404, pages::page(404)).await;
+                return self.finish(session, ctx, 404).await;
             }
-            Err(()) => return self.finish(session, ctx, 400, pages::page(400)).await,
+            Err(()) => return self.finish(session, ctx, 400).await,
         };
         let path = req.uri.path().to_string();
         let table = self.state.table.load();
         let Some(route) = table.lookup(&host, &path) else {
             m.no_route_total.fetch_add(1, Relaxed);
             ctx.host = host;
-            return self.finish(session, ctx, 404, pages::page(404)).await;
+            return self.finish(session, ctx, 404).await;
         };
         ctx.host = host;
+
+        if let Some(ip) = ctx.real_ip {
+            if !route.admits(ip) {
+                m.ip_denied_total.fetch_add(1, Relaxed);
+                return self.finish(session, ctx, 403).await;
+            }
+            let limit = route.config.rate_limit.or(self.state.cfg.rate_limit);
+            if let Some(limit) = limit
+                && let Err(retry) = self
+                    .state
+                    .limiter
+                    .check(scope_of(&route.config.id), ip, limit)
+            {
+                m.rate_limited_total.fetch_add(1, Relaxed);
+                return self.too_many(session, ctx, retry).await;
+            }
+        }
 
         // HTTP -> HTTPS redirect, only once a certificate for this host is
         // actually served (a pending first issuance must not break the
@@ -296,11 +383,13 @@ impl ProxyHttp for AmbiProxy {
         }
 
         if route.config.maintenance {
-            return self.finish(session, ctx, 503, pages::MAINTENANCE).await;
+            ctx.status = 503;
+            respond_html(session, 503, self.state.pages.maintenance(), None).await?;
+            return Ok(true);
         }
 
         if session.is_upgrade_req() && !route.config.websocket_enabled {
-            return self.finish(session, ctx, 403, pages::page(403)).await;
+            return self.finish(session, ctx, 403).await;
         }
 
         ctx.body_limit = route
@@ -315,7 +404,7 @@ impl ProxyHttp for AmbiProxy {
             .and_then(|v| v.parse::<u64>().ok());
         if declared.is_some_and(|n| n > ctx.body_limit) {
             m.body_too_large_total.fetch_add(1, Relaxed);
-            return self.finish(session, ctx, 413, pages::page(413)).await;
+            return self.finish(session, ctx, 413).await;
         }
 
         ctx.route = Some(route);
@@ -438,6 +527,9 @@ impl ProxyHttp for AmbiProxy {
             upstream.insert_header("x-forwarded-proto", if ctx.tls { "https" } else { "http" })?;
         }
         upstream.insert_header("x-forwarded-host", ctx.host.as_str())?;
+        if let Some(route) = &ctx.route {
+            apply_header_rules_req(upstream, &route.config.request_headers)?;
+        }
         Ok(())
     }
 
@@ -449,6 +541,18 @@ impl ProxyHttp for AmbiProxy {
     ) -> Result<()> {
         if let Some(a) = ctx.upstream {
             self.state.health.record_success(a);
+        }
+        Ok(())
+    }
+
+    async fn response_filter(
+        &self,
+        _session: &mut Session,
+        resp: &mut ResponseHeader,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        if let Some(route) = &ctx.route {
+            apply_header_rules_resp(resp, &route.config.response_headers)?;
         }
         Ok(())
     }
@@ -499,7 +603,7 @@ impl ProxyHttp for AmbiProxy {
         };
         if code > 0 {
             ctx.status = code;
-            let _ = respond_html(session, code, pages::page(code)).await;
+            let _ = respond_html(session, code, self.state.pages.page(code), None).await;
         }
         FailToProxy {
             error_code: code,
@@ -512,6 +616,12 @@ impl ProxyHttp for AmbiProxy {
         if ctx.counted_active {
             m.active_requests.fetch_sub(1, Relaxed);
         }
+        if ctx.in_flight
+            && let Some(ip) = ctx.real_ip
+        {
+            self.state.in_flight.release(ip);
+            ctx.in_flight = false;
+        }
         let status = session
             .response_written()
             .map(|r| r.status.as_u16())
@@ -521,7 +631,8 @@ impl ProxyHttp for AmbiProxy {
         let req = session.req_header();
         tracing::info!(
             target: "ambideploy::access",
-            client = ?ctx.client_ip,
+            client = ?ctx.real_ip.or(ctx.client_ip),
+            peer = ?ctx.client_ip,
             method = %req.method,
             host = %ctx.host,
             path = %req.uri.path(),
@@ -562,6 +673,13 @@ pub fn build_server(
         },
         "ambideploy-proxy",
     );
+    http.set_connection_filter(Arc::new(limits::ConnFilter {
+        deny: parse_nets("deny_ips", &state.cfg.deny_ips),
+        trusted: state.trusted.clone(),
+        rate: state.cfg.connection_rate,
+        limiter: RateLimiter::default(),
+        metrics: state.metrics.clone(),
+    }));
     http.add_tcp(&state.cfg.http_listen.to_string());
     let mut tls = pingora::listeners::tls::TlsSettings::intermediate("", "")
         .expect("TLS settings without files cannot fail");
@@ -614,22 +732,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cidr() {
-        let n = IpNet::parse("10.0.0.0/8").unwrap();
-        assert!(n.contains("10.1.2.3".parse().unwrap()));
-        assert!(!n.contains("11.0.0.1".parse().unwrap()));
-        assert!(
-            IpNet::parse("1.2.3.4")
-                .unwrap()
-                .contains("1.2.3.4".parse().unwrap())
+    fn client_resolution_only_trusts_configured_proxies() {
+        let st = ProxyState::new(ProxyConfig {
+            trusted_proxies: vec!["10.0.0.0/8".into()],
+            ..ProxyConfig::default()
+        });
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        // Untrusted peer: header ignored.
+        assert_eq!(
+            st.resolve_client(ip("1.1.1.1"), Some("6.6.6.6")),
+            ip("1.1.1.1")
         );
-        assert!(
-            IpNet::parse("fd00::/8")
-                .unwrap()
-                .contains("fd12::1".parse().unwrap())
+        // Trusted peer: right-most untrusted entry, spoofed left part ignored.
+        assert_eq!(
+            st.resolve_client(ip("10.0.0.1"), Some("6.6.6.6, 2.2.2.2, 10.0.0.9")),
+            ip("2.2.2.2")
         );
-        assert!(IpNet::parse("10.0.0.0/33").is_none());
-        assert!(IpNet::parse("nope").is_none());
+        assert_eq!(st.resolve_client(ip("10.0.0.1"), None), ip("10.0.0.1"));
+        assert_eq!(
+            st.resolve_client(ip("10.0.0.1"), Some("garbage, 10.0.0.2")),
+            ip("10.0.0.2")
+        );
+        assert_eq!(
+            st.resolve_client(ip("10.0.0.1"), Some("nope")),
+            ip("10.0.0.1")
+        );
     }
 
     #[test]

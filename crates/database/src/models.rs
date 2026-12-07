@@ -180,6 +180,9 @@ pub struct Domain {
     pub maintenance: bool,
     pub max_body_bytes: Option<i64>,
     pub created_at: i64,
+    /// Rate limit, IP rules and header rules.
+    #[sqlx(json)]
+    pub policy: ambideploy_core::routing::RoutePolicy,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize)]

@@ -7,8 +7,8 @@ use ambideploy_core::domain::HostPattern;
 use ambideploy_core::model::{
     validate_env_key, validate_env_value, validate_image_ref, validate_resource_name,
 };
-use ambideploy_core::routing::normalize_path_prefix;
-use ambideploy_database::repo::{NewApplication, NewDomain};
+use ambideploy_core::routing::{RoutePolicy, normalize_path_prefix};
+use ambideploy_database::repo::{DomainSettings, NewApplication, NewDomain};
 use ambideploy_database::{Application, Deployment, Domain, Project};
 
 use crate::auth::AuthUser;
@@ -585,20 +585,41 @@ pub async fn add_domain(
     Ok(d)
 }
 
-#[derive(Debug, Deserialize)]
-pub struct DomainTlsInput {
+/// Partial update of a domain. Omitted fields keep their value; `policy`
+/// replaces the whole policy when given.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DomainUpdate {
     #[serde(default)]
     pub ssl_enabled: Option<bool>,
     #[serde(default)]
     pub redirect_https: Option<bool>,
+    #[serde(default)]
+    pub websocket_enabled: Option<bool>,
+    #[serde(default)]
+    pub maintenance: Option<bool>,
+    #[serde(default)]
+    pub priority: Option<i64>,
+    /// Request body limit in bytes; 0 means the proxy default.
+    #[serde(default)]
+    pub max_body_bytes: Option<u64>,
+    #[serde(default)]
+    pub policy: Option<RoutePolicy>,
 }
 
-/// Turn HTTPS and the HTTP-to-HTTPS redirect on or off for a domain.
-pub async fn update_domain_tls(
+const MAX_PRIORITY: i64 = 1000;
+/// 16 GiB: large uploads should go to object storage, not through a proxy
+/// limit nobody notices.
+const MAX_BODY_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
+
+/// Update a domain's HTTPS, routing and hardening settings. Everything is
+/// validated before anything is stored; if publishing the routes still
+/// fails, the previous settings are restored.
+pub async fn update_domain(
     state: &AppState,
     u: &AuthUser,
     id: &str,
-    input: DomainTlsInput,
+    input: DomainUpdate,
 ) -> ApiResult<Domain> {
     u.require_write()?;
     let d = state.db.get_domain(id).await?.ok_or(ApiError::NotFound)?;
@@ -610,10 +631,56 @@ pub async fn update_domain_tls(
             "redirect_https requires ssl_enabled".into(),
         ));
     }
+    let priority = input.priority.unwrap_or(d.priority);
+    if !(-MAX_PRIORITY..=MAX_PRIORITY).contains(&priority) {
+        return Err(ApiError::BadRequest(format!(
+            "priority must be between -{MAX_PRIORITY} and {MAX_PRIORITY}"
+        )));
+    }
+    let max_body = match input.max_body_bytes {
+        None => d.max_body_bytes,
+        Some(0) => None,
+        Some(n) if n <= MAX_BODY_LIMIT => Some(n as i64),
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "max_body_bytes must be at most 16 GiB".into(),
+            ));
+        }
+    };
+    let mut policy = input.policy.unwrap_or_else(|| d.policy.clone());
+    policy
+        .normalize()
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let settings = DomainSettings {
+        websocket_enabled: input.websocket_enabled.unwrap_or(d.websocket_enabled),
+        maintenance: input.maintenance.unwrap_or(d.maintenance),
+        priority,
+        max_body_bytes: max_body,
+        policy,
+    };
+    let previous = DomainSettings {
+        websocket_enabled: d.websocket_enabled,
+        maintenance: d.maintenance,
+        priority: d.priority,
+        max_body_bytes: d.max_body_bytes,
+        policy: d.policy.clone(),
+    };
+    let tls_changed = ssl != d.ssl_enabled || redirect != d.redirect_https;
     state.db.set_domain_tls(id, ssl, redirect).await?;
-    state.publish_routes().await?;
-    state.tls.wake.notify_one();
-    audit(state, u, "domain.tls", &d.domain).await;
+    state.db.update_domain_settings(id, &settings).await?;
+    if let Err(e) = state.publish_routes().await {
+        let _ = state
+            .db
+            .set_domain_tls(id, d.ssl_enabled, d.redirect_https)
+            .await;
+        let _ = state.db.update_domain_settings(id, &previous).await;
+        let _ = state.publish_routes().await;
+        return Err(e);
+    }
+    if tls_changed {
+        state.tls.wake.notify_one();
+    }
+    audit(state, u, "domain.update", &d.domain).await;
     state.db.get_domain(id).await?.ok_or(ApiError::NotFound)
 }
 

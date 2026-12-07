@@ -617,7 +617,7 @@ pub fn app_detail(ctx: &PageCtx, vm: AppDetailVm) -> String {
                     <td>{if d.ssl_enabled { "on" } else { "off" }}</td>
                     <td>{if d.redirect_https { "yes" } else { "no" }}</td>
                     <td>{if d.websocket_enabled { "yes" } else { "no" }}</td>
-                    <td>{w.then(|| {
+                    <td><a class="btn ghost small" href={format!("/domains/{}", d.id)}>"Settings"</a>" "{w.then(|| {
                         let tls = format!("/domains/{}/tls", d.id);
                         let (ssl_next, ssl_label) = if d.ssl_enabled { ("0", "Disable HTTPS") } else { ("1", "Enable HTTPS") };
                         let (red_next, red_label) = if d.redirect_https { ("0", "Stop redirect") } else { ("1", "Redirect to HTTPS") };
@@ -983,7 +983,7 @@ pub fn domains(ctx: &PageCtx, rows: Vec<DomainRow>) -> String {
         view! { <div class="card"><table>
             <thead><tr><th>"Domain"</th><th>"Path"</th><th>"Application"</th><th>"HTTPS"</th><th>"Redirect"</th></tr></thead>
             <tbody>{rows.into_iter().map(|d| { let h = format!("/apps/{}", d.app_id); view! {
-                <tr><td class="mono">{d.domain}</td><td class="mono">{d.path_prefix}</td><td><a href=h>{d.app_name}</a></td><td>{if d.ssl_enabled { "on" } else { "off" }}</td><td>{if d.redirect_https { "yes" } else { "no" }}</td></tr>
+                <tr><td class="mono"><a href={format!("/domains/{}", d.id)}>{d.domain}</a></td><td class="mono">{d.path_prefix}</td><td><a href=h>{d.app_name}</a></td><td>{if d.ssl_enabled { "on" } else { "off" }}</td><td>{if d.redirect_https { "yes" } else { "no" }}</td></tr>
             }}).collect_view()}</tbody></table></div> }
         .into_any()
     };

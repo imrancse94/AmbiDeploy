@@ -1380,13 +1380,14 @@ async fn domain_tls(
     let app = st.db.get_domain(&id).await.ok().flatten().map(|d| d.app_id);
     let res = async {
         u.check_csrf(&f.csrf)?;
-        let d = service::update_domain_tls(
+        let d = service::update_domain(
             &st,
             &u,
             &id,
-            service::DomainTlsInput {
+            service::DomainUpdate {
                 ssl_enabled: f.ssl_enabled.map(|v| v == "1"),
                 redirect_https: f.redirect_https.map(|v| v == "1"),
+                ..Default::default()
             },
         )
         .await?;

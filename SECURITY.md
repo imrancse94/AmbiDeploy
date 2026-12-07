@@ -110,6 +110,22 @@ AmbiDeploy defends against:
   enforced.
 - When a request has both Content-Length and Transfer-Encoding, Pingora drops
   Content-Length and closes the connection. Regression tests cover this.
+- Per-client limits ([docs/proxy.md](docs/proxy.md)):
+  - a deny list and a connection rate, applied on accept before TLS
+  - an in-flight request limit
+  - per-route request rates (429 with `Retry-After`)
+  - IPv6 clients are counted per /64
+  - limit state is bounded in memory
+- Per-route IP allow and deny rules (403).
+- The client address for limits and rules comes from `X-Forwarded-For`
+  only when the peer is a trusted proxy. The right-most untrusted entry is
+  used; entries the client wrote are ignored.
+- Route header rules cannot touch framing, hop-by-hop or forwarding headers,
+  and values are printable ASCII. A route setting therefore cannot re-open
+  request smuggling, header injection or client address spoofing.
+- Client read and write timeouts apply to request bodies and responses.
+- Custom error pages are static files loaded at startup and never include
+  request data.
 - Route updates are validated before activation, and the last known good
   table keeps serving if an update is invalid.
 
@@ -235,7 +251,13 @@ AmbiDeploy defends against:
   another site's Host. This is standard reverse-proxy behaviour. It gives no
   access beyond requesting the other site directly, because all routes are
   public.
-- **HSTS is not sent by the proxy.** Applications can set it themselves.
+- **HSTS is not sent by default.** Set it per domain as a response header
+  rule, or from the application.
+- **Slow request headers.** Pingora reads headers with a fixed 60-second
+  per-read timeout. The connection rate and the in-flight limit bound how
+  many such connections one address can open, but they do not stop a
+  slow-header flood from many addresses. There is no proxy-wide cap on open
+  connections.
 - **Builds run on the server.** A Dockerfile from a repository runs arbitrary
   commands in BuildKit with network access. BuildKit isolates the build
   steps, but the build can use the server's CPU, memory, disk and network.
@@ -252,10 +274,6 @@ AmbiDeploy defends against:
   control plane.
 - **No two-factor authentication** yet.
 - **Project-level permissions** are not enforced yet; roles apply globally.
-- **Not implemented yet:**
-  - rate limiting and connection limits in the proxy
-  - custom error pages
-  - IP allow and deny lists
 - **Dependency advisories.** `cargo audit` reports no vulnerabilities. It
   reports five *unmaintained* crates, all pulled in by Pingora or Leptos:
 

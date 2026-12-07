@@ -4,7 +4,7 @@ Status of AmbiDeploy against the phases in [CLAUDE.md](CLAUDE.md). This file
 is updated at every checkpoint. **Nothing is listed as done unless it is
 implemented and was exercised by tests or by a recorded manual run.**
 
-Last updated: 2026-12-07 (Phase 8: databases and backups), version 0.1.0 (unreleased).
+Last updated: 2026-12-07 (proxy hardening), version 0.1.0 (unreleased).
 
 ## Phase status
 
@@ -12,7 +12,7 @@ Last updated: 2026-12-07 (Phase 8: databases and backups), version 0.1.0 (unrele
 |---|---|
 | 1. Foundation | **Done.** Workspace, schema, migrations, security primitives |
 | 2. Docker engine | **Mostly done.** Privileged worker: images, BuildKit builds, Compose v2, volumes, image pruning. Not done: events beyond ingress, stats, terminal |
-| 3. Pingora proxy | **Done for HTTP.** Not done: rate and connection limits, custom error pages, IP allow and deny lists |
+| 3. Pingora proxy | **Done.** Including rate and connection limits, in-flight limits, custom error pages, IP allow and deny lists, header rules. Not done: gRPC (HTTP/2 upstreams) |
 | 4. HTTPS and certificates | **Done, except a run against a real CA.** HTTPS listener, dynamic SNI, hot replacement, ACME HTTP-01/DNS-01 (Cloudflare), renewal, uploads, redirects. The ACME order flow has not yet run against Pebble or Let's Encrypt staging (see Pending) |
 | 5. Control plane | **Done for the vertical slice.** Not done: 2FA, project-level permissions, teams UI, OpenAPI |
 | 6. Dashboard | **Partial.** SSR pages work with real data. Not done: WASM hydration, live WebSocket logs, terminal, monitoring charts |
@@ -53,6 +53,21 @@ Last updated: 2026-12-07 (Phase 8: databases and backups), version 0.1.0 (unrele
   - hop-by-hop header stripping and body size limits
   - WebSocket and streaming pass-through
   - maintenance mode
+- Hardening ([docs/proxy.md](docs/proxy.md)):
+  - connection deny list and per-address connection rate, enforced on
+    accept, before TLS
+  - in-flight request limit per client
+  - per-route and default request rates: token buckets, 429 with
+    `Retry-After`, IPv6 counted per /64, bounded memory
+  - per-route IP allow and deny rules
+  - request and response header rules (proxy-owned headers refused)
+  - client read and write timeouts
+  - custom error pages
+  - client address from trusted proxies (right-most untrusted
+    `X-Forwarded-For` entry)
+  - settings from the dashboard (domain settings page) and
+    `PATCH /api/v1/domains/{id}`
+  - Compose environment overrides
 - Request smuggling regression tests.
 - Prometheus metrics, and `/status` on an authenticated admin socket.
 
@@ -257,8 +272,9 @@ Last updated: 2026-12-07 (Phase 8: databases and backups), version 0.1.0 (unrele
 - A public route to the control plane in Docker Compose installs.
 
 **Proxy**
-- Rate limiting, connection limits, custom error pages, IP allow and deny
-  lists.
+- A proxy-wide cap on open connections (Pingora 0.9 has no connection-close
+  hook) and a total timeout for reading request headers. See
+  [docs/proxy.md](docs/proxy.md#limitations).
 
 **Backups**
 - Application volume backups (only managed databases and the control plane
@@ -281,22 +297,25 @@ Last updated: 2026-12-07 (Phase 8: databases and backups), version 0.1.0 (unrele
 
 ## Tests
 
-`AMBIDEPLOY_DOCKER_TESTS=1 AMBIDEPLOY_NETWORK_TESTS=1 AMBIDEPLOY_DB_TEST_ENGINES=all cargo test --workspace`
-passes all 135 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
-`cargo deny check` also pass (2026-12-07):
+`AMBIDEPLOY_DOCKER_TESTS=1 AMBIDEPLOY_NETWORK_TESTS=1 cargo test --workspace`
+passes all 152 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
+`cargo deny check` also pass (2026-12-07). With `AMBIDEPLOY_DB_TEST_ENGINES=all`,
+the database test covers all six engines (last run for Phase 8).
 
 | Suite | Tests |
 |---|---|
-| core (routing, domains, config, TLS types, models, Git/Compose validation, database engines, frames) | 36 |
-| proxy unit / end-to-end (Pingora against real backends, real TLS handshakes, HTTP/2) | 5 / 24 |
-| api unit / integration auth / TLS / sources and webhooks | 11 / 9 / 4 / 6 |
+| core (routing, route policy, networks, domains, config, TLS types, models, Git/Compose validation, database engines, frames) | 41 |
+| proxy unit (limiters, client resolution, error pages) | 10 |
+| proxy end-to-end (Pingora against real backends, real TLS handshakes, HTTP/2, IP rules, rate limits, header rules) | 27 |
+| proxy end-to-end limits / deny list (in-flight, connection rate, custom pages; refusal before TLS) | 1 / 1 |
+| api unit / integration auth / TLS / sources and webhooks / domain settings | 12 / 9 / 4 / 6 / 1 |
 | api engine against real Docker (Dockerfile app, Compose app) | 2 |
 | api databases and backups against real Docker / S3 client / dashboard pages | 1 / 1 / 1 |
 | acme (directories; Cloudflare client against a local mock API) | 3 |
 | database | 8 |
 | security (certificate parsing, backup file format) | 12 |
 | dashboard | 3 |
-| worker unit / Docker integration / every database engine (real Engine, labelled resources only) | 2 / 4 / 1 |
+| worker unit / Docker integration / database engines (real Engine, labelled resources only) | 2 / 4 / 1 |
 | cli (systemd units, control-plane backup and restore) | 2 |
 
 `cargo audit`: no vulnerabilities; five unmaintained transitive crates (see
@@ -384,6 +403,19 @@ the run was 17.3 MB.
   acknowledged with `#[allow(deprecated)]` in two places.
 - 2026-12-07: `ambideploy dev` uses Let's Encrypt staging, so development
   never requests production certificates.
+- 2026-12-07 (proxy hardening): Connection limits run as a Pingora
+  connection filter (`connection_filter` feature), before TLS, so refused
+  clients cost no handshake. Pingora 0.9 has no close hook, so connections
+  are rate-limited when they open, and the per-client concurrency limit
+  counts in-flight requests instead of open connections.
+- 2026-12-07 (proxy hardening): Per-domain policy is one JSON column
+  (`domains.policy`) holding the same `RoutePolicy` type that the proxy
+  validates, rather than a column per setting. Empty policy fields are left
+  out of route snapshots, so existing snapshots and versions did not change.
+- 2026-12-07 (proxy hardening): Limiter memory is bounded per shard, with
+  eviction when full, rather than unbounded maps or a background sweeper.
+  Under address spraying, forgetting a client is better than exhausting
+  memory.
 - 2026-12-07 (Phase 8): Backup files use the STREAM construction from the
   `aead` crate (AES-256-GCM, 64 KiB records, last-record flag in the nonce)
   rather than one AEAD call per file. This lets dumps stream without being

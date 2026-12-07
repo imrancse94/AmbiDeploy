@@ -7,7 +7,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ambideploy_core::config::ProxyConfig;
-use ambideploy_core::routing::{LbPolicy, RouteConfig, RouteSnapshot, UpstreamConfig};
+use ambideploy_core::routing::{
+    HeaderRules, HeaderValue, LbPolicy, RateLimit, RouteConfig, RouteSnapshot, UpstreamConfig,
+};
 use ambideploy_core::tls::{AcmeChallenge, TlsCertificate, TlsSnapshot};
 use ambideploy_proxy::{ProxyState, build_server, sync};
 use rustls::pki_types::pem::PemObject;
@@ -111,16 +113,18 @@ async fn backend(id: &'static str, listener: tokio::net::TcpListener) {
             }
             let g = |k: &str| h.get(k).cloned().unwrap_or_default();
             let body = format!(
-                "id={id}\npath={path}\nxff={}\nxrealip={}\nproto={}\nfhost={}\nforwarded={}\nproxyauth={}\nbody={have}\n",
+                "id={id}\npath={path}\nxff={}\nxrealip={}\nproto={}\nfhost={}\nforwarded={}\nproxyauth={}\ncustom={}\ncookie={}\nbody={have}\n",
                 g("x-forwarded-for"),
                 g("x-real-ip"),
                 g("x-forwarded-proto"),
                 g("x-forwarded-host"),
                 g("forwarded"),
                 g("proxy-authorization"),
+                g("x-custom"),
+                g("cookie"),
             );
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Powered-By: backend\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = s.write_all(resp.as_bytes()).await;
@@ -151,6 +155,11 @@ fn route(id: &str, domain: &str, path: &str, ups: &[(SocketAddr, u32)]) -> Route
         enabled: true,
         maintenance: false,
         max_body_bytes: None,
+        rate_limit: None,
+        ip_allow: vec![],
+        ip_deny: vec![],
+        request_headers: HeaderRules::default(),
+        response_headers: HeaderRules::default(),
     }
 }
 
@@ -190,6 +199,8 @@ fn fixture() -> &'static Fixture {
             health_check_failures: 1,
             trusted_proxies: vec!["10.9.9.9".into()],
             threads: 2,
+            // Tests open many connections at once from one address.
+            connection_rate: None,
             ..ProxyConfig::default()
         };
         let state = ProxyState::new(cfg);
@@ -203,6 +214,32 @@ fn fixture() -> &'static Fixture {
         nows.websocket_enabled = false;
         let mut big = route("big", "big.test.local", "/", &[(a, 1)]);
         big.max_body_bytes = Some(10 * 1024 * 1024);
+        let mut denied = route("denied", "denied.test.local", "/", &[(a, 1)]);
+        denied.ip_deny = vec!["127.0.0.0/8".into()];
+        let mut allow_other = route("allow-other", "allow-other.test.local", "/", &[(a, 1)]);
+        allow_other.ip_allow = vec!["10.0.0.0/8".into()];
+        let mut allow_me = route("allow-me", "allow-me.test.local", "/", &[(a, 1)]);
+        allow_me.ip_allow = vec!["10.0.0.0/8".into(), "127.0.0.1".into()];
+        let mut limited = route("limited", "limited.test.local", "/", &[(a, 1)]);
+        limited.rate_limit = Some(RateLimit {
+            requests_per_second: 1,
+            burst: 3,
+        });
+        let mut headers = route("headers", "headers.test.local", "/", &[(a, 1)]);
+        headers.request_headers = HeaderRules {
+            set: vec![HeaderValue {
+                name: "X-Custom".into(),
+                value: "from-proxy".into(),
+            }],
+            remove: vec!["cookie".into()],
+        };
+        headers.response_headers = HeaderRules {
+            set: vec![HeaderValue {
+                name: "Strict-Transport-Security".into(),
+                value: "max-age=63072000".into(),
+            }],
+            remove: vec!["x-powered-by".into()],
+        };
         let snap = RouteSnapshot {
             version: 1,
             routes: vec![
@@ -219,6 +256,11 @@ fn fixture() -> &'static Fixture {
                 maint,
                 nows,
                 big,
+                denied,
+                allow_other,
+                allow_me,
+                limited,
+                headers,
             ],
         };
         assert!(sync::apply(&state, &snap));
@@ -768,4 +810,62 @@ fn route_update_is_atomic_and_invalid_update_is_rejected() {
     assert!(!sync::apply(&f.state, &bad));
     assert_eq!(f.state.table.version(), before);
     assert_eq!(get("app.test.local", "/").0, 200);
+}
+
+#[test]
+fn ip_rules_per_route() {
+    let (status, body) = get("denied.test.local", "/");
+    assert_eq!(status, 403);
+    assert!(
+        body.contains("Forbidden") && !body.contains("id="),
+        "{body}"
+    );
+    assert_eq!(get("allow-other.test.local", "/").0, 403);
+    assert_eq!(get("allow-me.test.local", "/").0, 200);
+}
+
+#[test]
+fn rate_limit_per_route_answers_429_with_retry_after() {
+    let mut codes = Vec::new();
+    let mut retry = None;
+    for _ in 0..6 {
+        let (status, text) = get("limited.test.local", "/");
+        if status == 429 {
+            retry = text.lines().find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("retry-after: ")
+                    .map(str::to_string)
+            });
+        }
+        codes.push(status);
+    }
+    assert_eq!(&codes[..3], &[200, 200, 200], "{codes:?}");
+    assert!(codes[3..].contains(&429), "{codes:?}");
+    assert_eq!(retry.as_deref(), Some("1"));
+    // The limit is per route: other routes are unaffected.
+    assert_eq!(get("app.test.local", "/").0, 200);
+    let m = fixture().state.metrics.render(0, 0);
+    assert!(m.contains("ambideploy_proxy_rate_limited_total "), "{m}");
+}
+
+#[test]
+fn header_rules_apply_to_request_and_response() {
+    let (status, text) = raw(
+        "GET / HTTP/1.1\r\nHost: headers.test.local\r\nCookie: session=secret\r\nX-Custom: from-client\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("custom=from-proxy\n"), "{text}");
+    assert!(text.contains("cookie=\n"), "{text}");
+    let lower = text.to_ascii_lowercase();
+    assert!(
+        lower.contains("strict-transport-security: max-age=63072000"),
+        "{text}"
+    );
+    assert!(!lower.contains("x-powered-by"), "{text}");
+    // Routes without rules pass the backend's headers through.
+    let (_, other) = get("app.test.local", "/");
+    assert!(
+        other.to_ascii_lowercase().contains("x-powered-by: backend"),
+        "{other}"
+    );
 }

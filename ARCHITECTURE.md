@@ -104,6 +104,25 @@ its own system user (native install) or in its own container (Compose install):
   - When a request carries both Content-Length and Transfer-Encoding, Pingora
     drops Content-Length and closes the connection (RFC 9112 §6.3). Smuggling
     regression tests cover this.
+- **Limits and route policy** ([docs/proxy.md](docs/proxy.md)).
+  - Each domain row has a JSON `policy`: rate limit, IP allow and deny
+    rules, request and response header rules. It is copied into its
+    `RouteConfig`. Core validates it with `RoutePolicy::normalize`, and
+    the proxy validates it again in `RoutingTable::build`. IP rules are
+    compiled into the route, so checking them costs no allocation.
+  - In request order:
+    1. Pingora's connection filter applies `deny_ips` and the per-address
+       connection rate before TLS.
+    2. ACME challenges are answered.
+    3. The client address is resolved through `trusted_proxies`.
+    4. The in-flight limit is taken.
+    5. The route is looked up.
+    6. IP rules, then the route's rate limit.
+    7. HTTPS redirect, maintenance, body limits.
+    8. Header rules, applied while proxying.
+  - Limit state is sharded behind short mutexes and bounded (32 shards ×
+    4096 clients). Full shards drop idle entries at most once a second,
+    then arbitrary ones.
 
 ## Deployment engine
 

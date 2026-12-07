@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{self, ApiUser, ClientIp};
 use crate::error::{ApiError, ApiResult};
-use crate::service::{self, AppInput, DomainInput, DomainTlsInput, EnvInput, ProjectInput};
+use crate::service::{self, AppInput, DomainInput, DomainUpdate, EnvInput, ProjectInput};
 use crate::state::AppState;
 
 fn ok<T: Serialize>(v: T) -> Json<Value> {
@@ -283,9 +283,9 @@ async fn update_domain(
     State(st): State<AppState>,
     ApiUser(u): ApiUser,
     Path(id): Path<String>,
-    Json(i): Json<DomainTlsInput>,
+    Json(i): Json<DomainUpdate>,
 ) -> ApiResult<Json<Value>> {
-    Ok(ok(service::update_domain_tls(&st, &u, &id, i).await?))
+    Ok(ok(service::update_domain(&st, &u, &id, i).await?))
 }
 
 async fn list_certificates(
