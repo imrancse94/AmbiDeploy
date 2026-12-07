@@ -3,6 +3,7 @@
 
 pub mod backup;
 pub mod certs;
+pub mod totp;
 
 use std::io::Write;
 use std::path::Path;

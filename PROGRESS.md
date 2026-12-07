@@ -14,7 +14,7 @@ Last updated: 2026-12-07 (update, rollback, uninstall), version 0.1.0 (unrelease
 | 2. Docker engine | **Mostly done.** Privileged worker: images, BuildKit builds, Compose v2, volumes, image pruning. Not done: events beyond ingress, stats, terminal |
 | 3. Pingora proxy | **Done.** Including rate and connection limits, in-flight limits, custom error pages, IP allow and deny lists, header rules. Not done: gRPC (HTTP/2 upstreams) |
 | 4. HTTPS and certificates | **Done, except a run against a real CA.** HTTPS listener, dynamic SNI, hot replacement, ACME HTTP-01/DNS-01 (Cloudflare), renewal, uploads, redirects. The ACME order flow has not yet run against Pebble or Let's Encrypt staging (see Pending) |
-| 5. Control plane | **Done for the vertical slice.** Not done: 2FA, project-level permissions, teams UI, OpenAPI |
+| 5. Control plane | **Done for the vertical slice.** Two-factor authentication (TOTP, recovery codes, CLI reset). Not done: project-level permissions, teams UI, OpenAPI |
 | 6. Dashboard | **Partial.** SSR pages work with real data. Not done: WASM hydration, live WebSocket logs, terminal, monitoring charts |
 | 7. Deployment engine | **Done.** Image, Git (Dockerfile), pasted Dockerfile and Compose sources; registry and Git credentials; volumes; GitHub, GitLab and CI deploy webhooks; zero-downtime switching and rollback. Not done: GitHub App integration, branch and commit browsing in the UI, buildpacks (no Dockerfile) |
 | 8. Databases and backup | **Done.** PostgreSQL, MySQL, MariaDB, Redis, Valkey, MongoDB; encrypted dumps, schedules, retention, S3-compatible offsite copies, verify, restore with safety backup; control-plane backup and `ambideploy backup`/`restore`. Not done: application volume backups |
@@ -290,7 +290,7 @@ Last updated: 2026-12-07 (update, rollback, uninstall), version 0.1.0 (unrelease
 - Multi-server agent: mTLS, enrollment, remote Docker.
 - `update` against a real GitHub release; socket-handover proxy upgrade;
   Docker Compose update automation.
-- Two-factor authentication, project-level permissions, teams.
+- Project-level permissions, teams; API token listing and revocation.
 - OpenAPI document; WebSocket endpoints for live logs, terminal and metrics.
 - Monitoring history and alerts, Docker stats and event-driven container
   reconciliation (for example, container IP changes).
@@ -303,8 +303,8 @@ Last updated: 2026-12-07 (update, rollback, uninstall), version 0.1.0 (unrelease
 ## Tests
 
 `AMBIDEPLOY_DOCKER_TESTS=1 AMBIDEPLOY_NETWORK_TESTS=1 cargo test --workspace`
-passes all 157 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
-`cargo deny check` also pass (2026-12-07). With `AMBIDEPLOY_DB_TEST_ENGINES=all`,
+passes all 163 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
+`cargo deny check` also pass (2026-12-08). With `AMBIDEPLOY_DB_TEST_ENGINES=all`,
 the database test covers all six engines (last run for Phase 8).
 
 | Suite | Tests |
@@ -317,11 +317,12 @@ the database test covers all six engines (last run for Phase 8).
 | api engine against real Docker (Dockerfile app, Compose app) | 2 |
 | api databases and backups against real Docker / S3 client / dashboard pages | 1 / 1 / 1 |
 | acme (directories; Cloudflare client against a local mock API) | 3 |
+| api two-factor (enrollment, sign-in, replay, recovery codes, rate limit) | 2 |
 | database | 8 |
-| security (certificate parsing, backup file format) | 12 |
+| security (certificate parsing, backup file format, TOTP) | 15 |
 | dashboard | 3 |
 | worker unit / Docker integration / database engines (real Engine, labelled resources only) | 2 / 4 / 1 |
-| cli (systemd units, control-plane backup and restore, release signing and verification, uninstall plan) | 7 |
+| cli (systemd units, control-plane backup and restore, release signing and verification, uninstall plan, 2FA reset) | 8 |
 
 `cargo audit`: no vulnerabilities; five unmaintained transitive crates (see
 [SECURITY.md](SECURITY.md)).

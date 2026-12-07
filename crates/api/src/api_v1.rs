@@ -22,6 +22,9 @@ fn ok<T: Serialize>(v: T) -> Json<Value> {
 struct LoginInput {
     username: String,
     password: String,
+    /// Authenticator or recovery code, for accounts with 2FA.
+    #[serde(default)]
+    totp: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -64,7 +67,7 @@ async fn login(
     if !auth::same_origin(&headers) {
         return Err(ApiError::Forbidden);
     }
-    let user = auth::login(&st, &i.username, &i.password, ip).await?;
+    let user = auth::login(&st, &i.username, &i.password, i.totp.as_deref(), ip).await?;
     let ua = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok());

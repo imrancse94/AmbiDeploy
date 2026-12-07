@@ -58,6 +58,8 @@ rusty-s3 = { version = "0.10", default-features = false, features = ["rustcrypto
 url = "2"
 rand = "0.8"
 sha2 = "0.10"
+sha1 = "0.10"
+qrcodegen = "1"
 hmac = "0.12"
 hex = "0.4"
 base64 = "0.22"

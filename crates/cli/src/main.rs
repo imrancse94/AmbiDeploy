@@ -193,6 +193,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ReleaseCmd,
     },
+    /// Account recovery, run on the server itself
+    User {
+        #[command(subcommand)]
+        cmd: UserCmd,
+    },
     /// Print the version
     Version,
     /// Exit 0 if the given local service answers (container health checks)
@@ -232,6 +237,16 @@ enum Cmd {
     Ssl {
         #[command(subcommand)]
         cmd: SslCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum UserCmd {
+    /// Turn off two-factor authentication for someone who lost their device
+    Disable2fa {
+        username: String,
+        #[arg(long, env = "AMBIDEPLOY_CONFIG")]
+        config: Option<PathBuf>,
     },
 }
 
@@ -303,6 +318,40 @@ enum ProxyCmd {
     Reload,
     /// Validate the stored routes exactly as the proxy would
     Validate,
+}
+
+/// Needs read/write access to the database, i.e. root on a native install.
+fn disable_2fa(cfg: &Config, username: &str) -> Result<(), String> {
+    let path = cfg.database_path();
+    if !path.exists() {
+        return Err(format!("no database at {}", path.display()));
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let db = ambideploy_database::Db::open(&path)
+            .await
+            .map_err(|e| e.to_string())?;
+        let user = db
+            .get_user_by_username(username)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no user named {username}"))?;
+        db.disable_totp(&user.id).await.map_err(|e| e.to_string())?;
+        db.audit(
+            None,
+            "auth.2fa_disabled_cli",
+            Some(&user.username),
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        println!("Two-factor authentication is off for {}.", user.username);
+        Ok(())
+    })
 }
 
 const UNITS: [&str; 3] = [
@@ -547,6 +596,9 @@ fn main() -> ExitCode {
                 },
             )
         }),
+        Cmd::User {
+            cmd: UserCmd::Disable2fa { username, config },
+        } => Config::load(config.as_deref()).and_then(|c| disable_2fa(&c, &username)),
         Cmd::Version => {
             println!(
                 "ambideploy {} ({}/{})",
@@ -764,5 +816,39 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod user_tests {
+    use super::*;
+
+    #[test]
+    fn disable_2fa_from_the_server() {
+        let base =
+            std::env::temp_dir().join(format!("ambi-2fa-{}", ambideploy_security::random_token(6)));
+        let cfg = Config {
+            base_dir: base.clone(),
+            ..Config::default()
+        };
+        assert!(disable_2fa(&cfg, "alice").is_err(), "no database yet");
+        std::fs::create_dir_all(cfg.data_dir()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let db = rt.block_on(async {
+            let db = ambideploy_database::Db::open(&cfg.database_path())
+                .await
+                .unwrap();
+            let u = db.create_user("alice", "x", "owner").await.unwrap();
+            db.set_totp_pending(&u.id, Some("enc")).await.unwrap();
+            assert!(db.enable_totp(&u.id, "enc", 1, &[], "").await.unwrap());
+            db
+        });
+        assert!(disable_2fa(&cfg, "nobody").is_err());
+        disable_2fa(&cfg, "Alice").unwrap();
+        rt.block_on(async {
+            let u = db.get_user_by_username("alice").await.unwrap().unwrap();
+            assert!(u.totp_secret_enc.is_none());
+        });
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

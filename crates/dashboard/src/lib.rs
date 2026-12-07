@@ -5,6 +5,7 @@
 //! there are no placeholder widgets. All dynamic text is HTML-escaped by
 //! Leptos.
 
+pub mod account;
 pub mod data;
 pub mod pages;
 pub mod routing;
@@ -42,6 +43,7 @@ const NAV: &[(&str, &str, &str)] = &[
     ("backups", "/backups", "Backups"),
     ("registries", "/registries", "Registries"),
     ("audit", "/audit", "Audit Log"),
+    ("account", "/account", "Account"),
 ];
 
 /// Render a full authenticated page.

@@ -14,7 +14,9 @@ pub mod remote;
 pub mod service;
 pub mod state;
 pub mod tls;
+pub mod two_factor;
 pub mod ui;
+pub mod ui_account;
 pub mod ui_data;
 pub mod ui_routing;
 pub mod webhook;
@@ -73,6 +75,7 @@ async fn origin_guard(req: Request, next: Next) -> Response {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .merge(ui::router())
+        .merge(ui_account::router())
         .merge(ui_data::router())
         .merge(ui_routing::router())
         .nest("/api/v1", api_v1::router())

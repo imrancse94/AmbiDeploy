@@ -9,4 +9,5 @@ publish.workspace = true
 
 [dependencies]
 leptos.workspace = true
+qrcodegen.workspace = true
 serde.workspace = true

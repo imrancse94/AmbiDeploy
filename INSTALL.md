@@ -112,6 +112,21 @@ If the link expired, create a new one (works only while no account exists):
 sudo ambideploy setup-token
 ```
 
+### Two-factor authentication
+
+Turn it on under **Account** in the dashboard: scan the QR code with an
+authenticator app, enter the code, and save the recovery codes. Sign-in then
+asks for a code. API clients send it as `totp` to `/api/v1/auth/login`.
+
+If someone loses both the device and the recovery codes, run this on the
+server:
+
+```bash
+sudo ambideploy user disable-2fa <username>
+# Docker Compose installation:
+docker compose exec core ambideploy user disable-2fa <username>
+```
+
 ### Operating
 
 ```bash

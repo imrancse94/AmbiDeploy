@@ -287,6 +287,7 @@ pub fn login(error: Option<&str>) -> String {
             <form method="post" action="/login">
                 <div class="field"><label for="u">"Username"</label><input id="u" name="username" autocomplete="username" required/></div>
                 <div class="field"><label for="p">"Password"</label><input id="p" name="password" type="password" autocomplete="current-password" required/></div>
+                <div class="field"><label for="c">"Two-factor code (if enabled)"</label><input id="c" name="code" autocomplete="one-time-code"/></div>
                 <button class="btn" type="submit">"Sign in"</button>
             </form>
         },

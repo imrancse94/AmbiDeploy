@@ -143,6 +143,8 @@ async fn login_page(State(st): State<AppState>, headers: HeaderMap) -> Response 
 struct LoginForm {
     username: String,
     password: String,
+    #[serde(default)]
+    code: String,
 }
 
 async fn login_submit(
@@ -154,7 +156,7 @@ async fn login_submit(
     if !auth::same_origin(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match auth::login(&st, f.username.trim(), &f.password, ip).await {
+    match auth::login(&st, f.username.trim(), &f.password, Some(&f.code), ip).await {
         Ok(user) => {
             let ua = headers
                 .get(header::USER_AGENT)
@@ -183,7 +185,12 @@ async fn login_submit(
             false,
             "Too many failed attempts. Try again in 15 minutes.",
         ),
-        Err(_) => redirect_with("/login", false, "Invalid username or password."),
+        Err(ApiError::TotpRequired) => redirect_with(
+            "/login",
+            false,
+            "Enter the code from your authenticator app as well.",
+        ),
+        Err(_) => redirect_with("/login", false, "Invalid username, password or code."),
     }
 }
 

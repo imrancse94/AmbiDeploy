@@ -68,6 +68,15 @@ AmbiDeploy defends against:
   verified against a dummy hash, so response timing doesn't reveal which
   usernames exist.
 - Login rate limits: 5 failures per username and 20 per IP in 15 minutes.
+  Wrong two-factor codes count as failures.
+- Two-factor authentication (optional, per user; TOTP, RFC 6238):
+  - secrets encrypted with the master key (AAD `totp:<user>`)
+  - one step of clock drift accepted; a code cannot be used twice
+  - ten single-use recovery codes, stored as SHA-256
+  - enabling needs the password and ends other sessions; disabling or new
+    recovery codes need the password and a code
+  - API tokens are not asked for a code, including tokens created before 2FA
+    was enabled
 - Sessions:
   - a random 256-bit cookie, stored as SHA-256
   - cookie flags `HttpOnly`, `SameSite=Strict`, `Path=/`, plus `Secure` when
@@ -285,7 +294,8 @@ AmbiDeploy defends against:
   (`ambideploy backup --passphrase-file`) or a copy of the key offline.
 - **Application volumes are not backed up**, only managed databases and the
   control plane.
-- **No two-factor authentication** yet.
+- **Two-factor authentication cannot be made mandatory**, and API tokens
+  cannot be listed or revoked yet.
 - **Project-level permissions** are not enforced yet; roles apply globally.
 - **Dependency advisories.** `cargo audit` reports no vulnerabilities. It
   reports five *unmaintained* crates, all pulled in by Pingora or Leptos:

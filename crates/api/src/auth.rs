@@ -193,14 +193,64 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     }
 }
 
-/// Verify credentials with rate limiting and constant-ish timing.
+/// Verify credentials, including the second factor for accounts that have
+/// one. A wrong code counts against the same rate limit as a wrong password.
 pub async fn login(
+    state: &AppState,
+    username: &str,
+    password: &str,
+    code: Option<&str>,
+    ip: Option<IpAddr>,
+) -> Result<User, ApiError> {
+    let user = check_password(state, username, password, ip).await?;
+    if user.totp_secret_enc.is_some() {
+        let Some(code) = code.map(str::trim).filter(|c| !c.is_empty()) else {
+            return Err(ApiError::TotpRequired);
+        };
+        if !crate::two_factor::check_code(state, &user, code).await? {
+            return Err(failed(state, username, ip).await?);
+        }
+    }
+    state.db.clear_login_failures(&user_key(username)).await?;
+    Ok(user)
+}
+
+fn user_key(username: &str) -> String {
+    format!("user:{}", username.to_ascii_lowercase())
+}
+
+/// Count and audit a failed attempt.
+async fn failed(
+    state: &AppState,
+    username: &str,
+    ip: Option<IpAddr>,
+) -> Result<ApiError, ApiError> {
+    state.db.record_login_failure(&user_key(username)).await?;
+    if let Some(i) = ip {
+        state.db.record_login_failure(&format!("ip:{i}")).await?;
+    }
+    let _ = state
+        .db
+        .audit(
+            None,
+            "auth.login_failed",
+            Some(username),
+            ip.map(|i| i.to_string()).as_deref(),
+            None,
+        )
+        .await;
+    Ok(ApiError::Unauthorized)
+}
+
+/// Password check with rate limiting and constant-ish timing. Not a login by
+/// itself: accounts with a second factor still need it.
+pub async fn check_password(
     state: &AppState,
     username: &str,
     password: &str,
     ip: Option<IpAddr>,
 ) -> Result<User, ApiError> {
-    let ukey = format!("user:{}", username.to_ascii_lowercase());
+    let ukey = user_key(username);
     let ikey = ip.map(|i| format!("ip:{i}"));
     if state
         .db
@@ -229,27 +279,8 @@ pub async fn login(
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     match user {
-        Some(u) if ok && !u.disabled => {
-            state.db.clear_login_failures(&ukey).await?;
-            Ok(u)
-        }
-        _ => {
-            state.db.record_login_failure(&ukey).await?;
-            if let Some(k) = &ikey {
-                state.db.record_login_failure(k).await?;
-            }
-            let _ = state
-                .db
-                .audit(
-                    None,
-                    "auth.login_failed",
-                    Some(username),
-                    ip.map(|i| i.to_string()).as_deref(),
-                    None,
-                )
-                .await;
-            Err(ApiError::Unauthorized)
-        }
+        Some(u) if ok && !u.disabled => Ok(u),
+        _ => Err(failed(state, username, ip).await?),
     }
 }
 
