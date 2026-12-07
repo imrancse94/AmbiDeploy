@@ -139,6 +139,57 @@ AmbiDeploy defends against:
   tests). Zone and record IDs from responses are validated before use in URL
   paths.
 
+**Builds, Git and Compose**
+- `git`, `docker build` and `docker compose` run only in the worker, as
+  argument arrays with a cleared environment, a private `HOME` and a
+  per-build `DOCKER_CONFIG`. A cancelled or timed-out deployment kills them.
+- Git URLs:
+  - only `https://`, `ssh://` and `git@host:path`
+  - `file://`, `ext::`, option-looking values, embedded credentials, and
+    loopback or link-local hosts are refused
+  - git itself allows only the https and ssh transports, including for
+    redirects and submodules
+  - hooks and credential helpers are disabled
+- Access tokens reach git through `GIT_CONFIG_*` environment variables, never
+  the command line. SSH keys are written to 0600 files in the build
+  directory, which is removed after every build.
+- SSH clones use `StrictHostKeyChecking=yes`. GitHub's and GitLab's published
+  host keys are built in. Other hosts must be added explicitly.
+- Dockerfile, build context, Compose file, Compose build contexts and env
+  files are resolved after following symlinks and must stay inside the
+  checkout.
+- Compose files are validated against an allowlist, and every refusal is
+  reported to the user.
+  - Refused: privileged mode, capabilities, devices, host namespaces,
+    published ports, bind mounts, external or fixed-name volumes, custom
+    networks, `volumes_from`, file-based secrets and configs.
+  - Every service gets `no-new-privileges`, bounded logs, a PID limit and
+    the ownership labels, which a file cannot override.
+- Application volumes must be AmbiDeploy-named (`ambi-v-…`) and are created
+  with the owner label. The worker refuses to mount any other volume.
+- Registry passwords, Git tokens and deploy keys are AES-256-GCM encrypted
+  (AAD `registry:<id>`, `git-credential:<id>`). Only admins can manage them,
+  and the API never returns them. They are redacted from build and
+  deployment logs, as are build-argument values.
+
+**Webhooks**
+- Per-application secrets, encrypted (AAD `webhook:<app>`) and visible only
+  to users who can deploy.
+- Verification:
+  - GitHub: HMAC-SHA256 over the body (`X-Hub-Signature-256`)
+  - GitLab: token compared in constant time
+  - CI deploy hook: HMAC over `<timestamp>.<body>`, timestamp within 5
+    minutes
+- Replay protection: every delivery id (GitHub and GitLab) or signature
+  (deploy hook) is accepted once and kept for 7 days.
+- Unknown applications and bad signatures get the same 401.
+- Pushes deploy only the configured branch, pinned to the pushed commit.
+- The deploy hook can change an image application's tag or digest but never
+  its repository, so a leaked secret cannot deploy a foreign image.
+- With `--domain`, the proxy exposes only `/api/v1/webhooks` of the control
+  plane. The full dashboard is exposed only with `core.public_dashboard =
+  true`.
+
 **Supply chain**
 - `Cargo.lock` is committed and the toolchain is pinned.
 - CI runs `cargo audit` and `cargo deny check`: advisories, licenses, banned
@@ -161,6 +212,15 @@ AmbiDeploy defends against:
   access beyond requesting the other site directly, because all routes are
   public.
 - **HSTS is not sent by the proxy.** Applications can set it themselves.
+- **Builds run on the server.** A Dockerfile from a repository runs arbitrary
+  commands in BuildKit with network access. BuildKit isolates the build
+  steps, but the build can use the server's CPU, memory, disk and network.
+  Deploy only repositories you trust, or build in CI and deploy prebuilt
+  images. Build arguments are visible in the image history; use environment
+  variables for secrets.
+- **Compose applications are recreated in place.** They do not get the
+  side-by-side zero-downtime switch, and a failed Compose deployment cannot
+  restore the previous containers.
 - **No two-factor authentication** yet.
 - **Project-level permissions** are not enforced yet; roles apply globally.
 - **Not implemented yet:**

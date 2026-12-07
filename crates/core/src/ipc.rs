@@ -89,6 +89,86 @@ pub async fn request(
         .map_err(|_| IpcError::Timeout)?
 }
 
+/// Upper bound for one line of a streamed response.
+pub const MAX_STREAM_LINE: usize = 64 * 1024;
+
+/// Send one JSON request and read a newline-delimited response, calling
+/// `on_line` for each line as it arrives. A non-2xx status is returned as
+/// an `IpcResponse` with the (bounded) body for the caller to decode.
+/// Dropping the future closes the connection, which the worker treats as
+/// cancellation.
+pub async fn request_lines(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Vec<u8>,
+    timeout: Duration,
+    mut on_line: impl FnMut(&str),
+) -> Result<IpcResponse, IpcError> {
+    let fut = async {
+        let stream = UnixStream::connect(socket)
+            .await
+            .map_err(|e| IpcError::Connect(socket.display().to_string(), e))?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| IpcError::Http(e.to_string()))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "ambideploy.internal")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|e| IpcError::Http(e.to_string()))?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| IpcError::Http(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let mut body = resp.into_body();
+        if !(200..300).contains(&status) {
+            let b = Limited::new(body, MAX_IPC_RESPONSE)
+                .collect()
+                .await
+                .map_err(|e| IpcError::Http(e.to_string()))?
+                .to_bytes();
+            return Ok(IpcResponse { status, body: b });
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| IpcError::Http(e.to_string()))?;
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            buf.extend_from_slice(&data);
+            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                let text = String::from_utf8_lossy(&line[..line.len() - 1]);
+                if !text.trim().is_empty() {
+                    on_line(&text);
+                }
+            }
+            if buf.len() > MAX_STREAM_LINE {
+                return Err(IpcError::Http("streamed line too long".into()));
+            }
+        }
+        if !buf.is_empty() {
+            on_line(&String::from_utf8_lossy(&buf));
+        }
+        Ok(IpcResponse {
+            status,
+            body: Bytes::new(),
+        })
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| IpcError::Timeout)?
+}
+
 /// Read a token file, trimming whitespace.
 pub fn read_token(path: &Path) -> std::io::Result<String> {
     Ok(std::fs::read_to_string(path)?.trim().to_string())

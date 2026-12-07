@@ -36,6 +36,7 @@ const NAV: &[(&str, &str, &str)] = &[
     ("proxy", "/proxy", "Reverse Proxy"),
     ("domains", "/domains", "Domains"),
     ("certificates", "/certificates", "SSL Certificates"),
+    ("registries", "/registries", "Registries"),
     ("audit", "/audit", "Audit Log"),
 ];
 

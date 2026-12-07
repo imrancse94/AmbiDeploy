@@ -522,6 +522,121 @@ async fn metrics(State(st): State<AppState>, ApiUser(u): ApiUser) -> ApiResult<R
     Ok(([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], out).into_response())
 }
 
+async fn list_registries(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(st.db.list_registries().await?))
+}
+
+async fn create_registry(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Json(i): Json<service::RegistryInput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    Ok((
+        StatusCode::CREATED,
+        ok(service::create_registry(&st, &u, i).await?),
+    ))
+}
+
+async fn delete_registry(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    service::delete_registry(&st, &u, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_git_credentials(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(st.db.list_git_credentials().await?))
+}
+
+async fn create_git_credential(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Json(i): Json<service::GitCredentialInput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    Ok((
+        StatusCode::CREATED,
+        ok(service::create_git_credential(&st, &u, i).await?),
+    ))
+}
+
+async fn delete_git_credential(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    service::delete_git_credential(&st, &u, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_volumes(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(st.db.list_volumes(&id).await?))
+}
+
+async fn add_volume(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+    Json(i): Json<service::VolumeInput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    Ok((
+        StatusCode::CREATED,
+        ok(service::add_volume(&st, &u, &id, i).await?),
+    ))
+}
+
+async fn delete_volume(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path((id, name)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    service::delete_volume(&st, &u, &id, &name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Webhook URLs and secret (callers who can deploy only).
+async fn get_webhook(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    u.require_write()?;
+    let app = st
+        .db
+        .get_application(&id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let base = service::public_base(&st, &headers);
+    Ok(ok(json!({
+        "secret": service::webhook_secret(&st, &app),
+        "github_url": format!("{base}/api/v1/webhooks/github/{id}"),
+        "gitlab_url": format!("{base}/api/v1/webhooks/gitlab/{id}"),
+        "deploy_url": format!("{base}/api/v1/webhooks/deploy/{id}"),
+    })))
+}
+
+async fn rotate_webhook(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(
+        json!({ "secret": service::rotate_webhook_secret(&st, &u, &id).await? }),
+    ))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
@@ -543,6 +658,25 @@ pub fn router() -> Router<AppState> {
             get(app_domains).post(add_domain),
         )
         .route("/applications/{id}/deploy", post(deploy))
+        .route(
+            "/applications/{id}/volumes",
+            get(list_volumes).post(add_volume),
+        )
+        .route("/applications/{id}/volumes/{name}", delete(delete_volume))
+        .route(
+            "/applications/{id}/webhook",
+            get(get_webhook).post(rotate_webhook),
+        )
+        .route("/registries", get(list_registries).post(create_registry))
+        .route("/registries/{id}", delete(delete_registry))
+        .route(
+            "/git-credentials",
+            get(list_git_credentials).post(create_git_credential),
+        )
+        .route("/git-credentials/{id}", delete(delete_git_credential))
+        .route("/webhooks/github/{id}", post(crate::webhook::github))
+        .route("/webhooks/gitlab/{id}", post(crate::webhook::gitlab))
+        .route("/webhooks/deploy/{id}", post(crate::webhook::deploy))
         .route("/domains", get(list_domains))
         .route("/domains/{id}", delete(delete_domain).patch(update_domain))
         .route(

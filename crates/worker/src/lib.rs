@@ -5,6 +5,8 @@
 //! every request. Its API is intentionally narrow (see
 //! `ambideploy_core::worker_api`).
 
+pub mod build;
+pub mod compose;
 pub mod docker;
 
 use std::path::Path;
@@ -17,9 +19,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
+use tokio::sync::mpsc;
+
+mod bytes_crate {
+    pub use axum::body::Bytes;
+}
 
 use ambideploy_core::worker_api::{
-    LogsResponse, PullRequest, RunRequest, StopRequest, WorkerError,
+    BuildEvent, BuildRequest, ComposeRequest, LogsResponse, PruneImagesRequest, PullRequest,
+    RunRequest, StopRequest, WorkerError,
 };
 
 use crate::docker::{DockerOps, WorkerOpError};
@@ -28,6 +36,89 @@ use crate::docker::{DockerOps, WorkerOpError};
 pub struct WorkerState {
     pub docker: DockerOps,
     pub token: Arc<String>,
+    pub build: Arc<build::BuildEnv>,
+    /// Bounds concurrent builds (CPU and disk heavy).
+    pub build_slots: Arc<tokio::sync::Semaphore>,
+}
+
+/// Stream a long-running operation as newline-delimited JSON events. The
+/// operation runs in its own task; if the client disconnects the event
+/// channel closes and subprocesses are killed.
+pub fn ndjson_stream<F, Fut>(f: F) -> Response
+where
+    F: FnOnce(mpsc::Sender<BuildEvent>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = BuildEvent> + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel::<BuildEvent>(64);
+    tokio::spawn(async move {
+        let done_tx = tx.clone();
+        let fin = f(tx).await;
+        let _ = done_tx.send(fin).await;
+    });
+    let stream = tokio_stream_lines(rx);
+    Response::builder()
+        .header("content-type", "application/x-ndjson")
+        .body(axum::body::Body::from_stream(stream))
+        .expect("static response")
+}
+
+fn tokio_stream_lines(
+    rx: mpsc::Receiver<BuildEvent>,
+) -> impl futures_util::Stream<Item = Result<bytes_crate::Bytes, std::io::Error>> {
+    futures_util::stream::unfold(rx, |mut rx| async move {
+        let ev = rx.recv().await?;
+        let mut line = serde_json::to_vec(&ev).unwrap_or_default();
+        line.push(b'\n');
+        Some((Ok(bytes_crate::Bytes::from(line)), rx))
+    })
+}
+
+async fn compose_handler(State(s): State<WorkerState>, Json(r): Json<ComposeRequest>) -> Response {
+    if let Err(e) = r.validate() {
+        return WorkerOpError::Invalid(e.to_string()).into_response();
+    }
+    ndjson_stream(move |tx| async move {
+        let _slot = match s.build_slots.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => return BuildEvent::Error("worker shutting down".into()),
+        };
+        compose::deploy(&s.build, &s.docker, r, tx).await
+    })
+}
+
+async fn build_handler(State(s): State<WorkerState>, Json(r): Json<BuildRequest>) -> Response {
+    if let Err(e) = r.validate() {
+        return WorkerOpError::Invalid(e.to_string()).into_response();
+    }
+    ndjson_stream(move |tx| async move {
+        let _slot = match s.build_slots.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                build::log(&tx, "waiting for a free build slot…").await;
+                match s.build_slots.clone().acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => return BuildEvent::Error("worker shutting down".into()),
+                }
+            }
+        };
+        build::build(&s.build, r, tx).await
+    })
+}
+
+impl WorkerState {
+    pub fn new(
+        docker: DockerOps,
+        token: String,
+        build: build::BuildEnv,
+        build_slots: usize,
+    ) -> Self {
+        Self {
+            docker,
+            token: Arc::new(token),
+            build: Arc::new(build),
+            build_slots: Arc::new(tokio::sync::Semaphore::new(build_slots.clamp(1, 8))),
+        }
+    }
 }
 
 impl IntoResponse for WorkerOpError {
@@ -85,6 +176,14 @@ pub fn router(state: WorkerState) -> Router {
         .route(
             "/v1/images/pull",
             post(|State(s): State<WorkerState>, Json(r): Json<PullRequest>| async move { s.docker.pull(&r).await.map(Json) }),
+        )
+        .route("/v1/builds", post(build_handler))
+        .route("/v1/compose", post(compose_handler))
+        .route(
+            "/v1/images/prune",
+            post(|State(s): State<WorkerState>, Json(r): Json<PruneImagesRequest>| async move {
+                s.docker.prune_images(&r).await.map(|n| Json(serde_json::json!({ "removed": n })))
+            }),
         )
         .route(
             "/v1/containers",

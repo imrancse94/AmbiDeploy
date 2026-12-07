@@ -89,6 +89,15 @@ pub struct CoreConfig {
     /// Session lifetime in hours.
     #[serde(default = "default_session_hours")]
     pub session_hours: u32,
+    /// Hostname under which the Pingora proxy forwards to the control plane
+    /// (with an automatic certificate). By default only the webhook
+    /// endpoints are served there; see `public_dashboard`.
+    #[serde(default)]
+    pub public_domain: Option<String>,
+    /// Also serve the dashboard, API and login page on `public_domain`.
+    /// Off by default: reach the dashboard through an SSH tunnel.
+    #[serde(default)]
+    pub public_dashboard: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,6 +120,13 @@ pub struct WorkerConfig {
     /// native installations, where the proxy runs on the host.
     #[serde(default)]
     pub ingress_containers: Vec<String>,
+    /// Concurrent image builds (each can use all CPUs).
+    #[serde(default = "default_build_concurrency")]
+    pub build_concurrency: usize,
+}
+
+fn default_build_concurrency() -> usize {
+    1
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -217,6 +233,8 @@ impl Default for CoreConfig {
             public_url: None,
             deploy_concurrency: default_deploy_concurrency(),
             session_hours: default_session_hours(),
+            public_domain: None,
+            public_dashboard: false,
         }
     }
 }
@@ -228,6 +246,7 @@ impl Default for WorkerConfig {
             docker_socket: default_docker_socket(),
             upstream_mode: UpstreamMode::default(),
             ingress_containers: Vec::new(),
+            build_concurrency: default_build_concurrency(),
         }
     }
 }
@@ -342,6 +361,10 @@ impl Config {
     /// Proxy-owned state (last-known-good route cache).
     pub fn proxy_state_dir(&self) -> PathBuf {
         self.base_dir.join("proxy")
+    }
+    /// Worker-private scratch space: Git checkouts, builds, Compose projects.
+    pub fn worker_dir(&self) -> PathBuf {
+        self.base_dir.join("worker")
     }
     pub fn logs_dir(&self) -> PathBuf {
         self.base_dir.join("logs")

@@ -223,7 +223,7 @@ pub async fn status(state: &AppState) -> ApiResult<Vec<NameStatus>> {
     let certs = state.db.list_certificates().await?;
     let now = now();
     let mut out = Vec::new();
-    for name in state.db.tls_names().await? {
+    for name in state.tls_names().await? {
         let best = best_cert(&certs, &name, now);
         out.push(NameStatus {
             certificate_id: best.map(|c| c.id.clone()),
@@ -302,7 +302,7 @@ pub async fn delete(state: &AppState, u: &AuthUser, id: &str) -> ApiResult<()> {
 /// Request renewal now, even for fresh certificates.
 pub async fn renew(state: &AppState, u: &AuthUser, name: Option<String>) -> ApiResult<Vec<String>> {
     u.require_admin()?;
-    let names = state.db.tls_names().await?;
+    let names = state.tls_names().await?;
     let selected: Vec<String> = match name {
         Some(n) => {
             let n = n.trim().to_ascii_lowercase();
@@ -587,7 +587,7 @@ async fn load_client(state: &AppState) -> Result<AcmeClient, String> {
 
 /// One pass: issue missing certificates and renew those that are due.
 pub async fn tick(state: &AppState) -> Result<(), String> {
-    let names = state.db.tls_names().await.map_err(|e| e.to_string())?;
+    let names = state.tls_names().await.map_err(|e| e.to_string())?;
     if state
         .db
         .prune_acme(&names)

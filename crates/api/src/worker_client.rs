@@ -92,6 +92,63 @@ impl WorkerClient {
         .ok_or_else(|| WorkerClientError::Decode("empty".into()))
     }
 
+    /// Run a streamed worker operation (build), forwarding each event to
+    /// `events`. Returns the final event. Dropping the future cancels the
+    /// operation in the worker.
+    pub async fn stream(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+        events: tokio::sync::mpsc::UnboundedSender<BuildEvent>,
+    ) -> Result<BuildEvent, WorkerClientError> {
+        let body = serde_json::to_vec(body).expect("serializable");
+        let mut last: Option<BuildEvent> = None;
+        let mut decode_err: Option<String> = None;
+        let r = ipc::request_lines(
+            &self.socket,
+            "POST",
+            path,
+            &self.token,
+            body,
+            Duration::from_secs(2 * 3600),
+            |line| match serde_json::from_str::<BuildEvent>(line) {
+                Ok(BuildEvent::Log(l)) => {
+                    let _ = events.send(BuildEvent::Log(l));
+                }
+                Ok(other) => last = Some(other),
+                Err(e) => decode_err = Some(e.to_string()),
+            },
+        )
+        .await
+        .map_err(|e| WorkerClientError::Unreachable(e.to_string()))?;
+        if !r.is_success() {
+            let message = serde_json::from_slice::<WorkerError>(&r.body)
+                .map(|e| e.error)
+                .unwrap_or_else(|_| String::from_utf8_lossy(&r.body).chars().take(300).collect());
+            return Err(WorkerClientError::Rejected {
+                status: r.status,
+                message,
+            });
+        }
+        if let Some(e) = decode_err {
+            return Err(WorkerClientError::Decode(e));
+        }
+        last.ok_or_else(|| {
+            WorkerClientError::Decode("worker closed the stream without a result".into())
+        })
+    }
+
+    pub async fn prune_images(&self, req: &PruneImagesRequest) -> Result<(), WorkerClientError> {
+        self.call::<serde_json::Value>(
+            "POST",
+            "/v1/images/prune",
+            Some(req),
+            Duration::from_secs(300),
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub async fn inspect(&self, id: &str) -> Result<ContainerStatus, WorkerClientError> {
         self.call::<ContainerStatus>(
             "GET",

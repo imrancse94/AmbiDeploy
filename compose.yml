@@ -5,7 +5,8 @@
 #
 # Services and security boundaries:
 #   init    one-shot: creates secrets and gives each service only its own
-#   worker  the ONLY service with the Docker socket; no network at all
+#   worker  the ONLY service with the Docker socket; outbound network only
+#           (Git clones), no published ports
 #   core    API + dashboard; host network, bound to 127.0.0.1:8000
 #   proxy   Pingora on :80/:443; no Docker socket, no master key; the worker
 #           attaches it to each application's private project network
@@ -52,7 +53,8 @@ services:
     # single privileged component. Primary group 10001 lets core reach the
     # worker IPC socket.
     user: "0:10001"
-    network_mode: none
+    # Outbound only, for cloning Git repositories. Nothing listens on it.
+    networks: [egress]
     depends_on:
       init: { condition: service_completed_successfully }
     environment:
@@ -60,6 +62,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - worker-secrets:/opt/ambideploy/secrets:ro
+      - worker-data:/opt/ambideploy/worker
       - run:/run/ambideploy
     healthcheck:
       test: ["CMD", "ambideploy", "healthcheck", "worker"]
@@ -68,7 +71,7 @@ services:
       retries: 3
     deploy:
       resources:
-        limits: { memory: 128M, cpus: "1.0" }
+        limits: { memory: 512M, cpus: "2.0" }
 
   core:
     <<: *hardening
@@ -125,12 +128,15 @@ services:
 networks:
   ingress:
     name: ambideploy-ingress
+  egress:
+    name: ambideploy-worker-egress
 
 volumes:
   core-data:
   core-secrets:
   worker-secrets:
   proxy-secrets:
+  worker-data:
   proxy-state:
   backups:
   run:

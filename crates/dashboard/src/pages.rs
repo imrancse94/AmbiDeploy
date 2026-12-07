@@ -135,12 +135,45 @@ pub struct ContainerRow {
     pub deployment_id: Option<String>,
 }
 
+/// Choices for selects: (id, label).
+pub type Choice = (String, String);
+
+#[derive(Clone, Debug, Default)]
+pub struct SourceVm {
+    pub source_type: String,
+    pub git_url: String,
+    pub git_branch: String,
+    pub git_credential_id: String,
+    pub build_context: String,
+    pub dockerfile_path: String,
+    pub dockerfile_inline: String,
+    pub build_args: String,
+    pub compose_inline: String,
+    pub compose_file: String,
+    pub compose_service: String,
+    pub registry_id: String,
+    pub auto_deploy: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct WebhookVm {
+    pub secret: String,
+    pub github_url: String,
+    pub gitlab_url: String,
+    pub deploy_url: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct AppDetailVm {
     pub id: String,
     pub name: String,
     pub project_name: String,
     pub image: String,
+    pub source: SourceVm,
+    pub credentials: Vec<Choice>,
+    pub registries: Vec<Choice>,
+    pub volumes: Vec<(String, String)>,
+    pub webhook: Option<WebhookVm>,
     pub internal_port: i64,
     pub replicas: i64,
     pub cpu_limit_millis: Option<i64>,
@@ -402,22 +435,74 @@ pub fn apps(
     ctx: &PageCtx,
     rows: Vec<AppRow>,
     projects: Vec<ProjectRow>,
+    credentials: Vec<Choice>,
+    registries: Vec<Choice>,
     can_write: bool,
 ) -> String {
     let form = (can_write && !projects.is_empty()).then(|| {
+        let common = |ctx: &PageCtx, kind: &'static str| {
+            let projects = projects.clone();
+            view! {
+                {csrf(ctx)}
+                <input type="hidden" name="source_type" value=kind/>
+                <div class="field"><label>"Project"</label>
+                    <select name="project_id">{projects.into_iter().map(|p| view! { <option value=p.id>{p.name}</option> }).collect_view()}</select>
+                </div>
+                <div class="field"><label>"Name"</label><input name="name" required pattern="[a-z0-9-]{1,48}" placeholder="web"/></div>
+                <div class="field"><label>"Internal port"</label><input name="internal_port" type="number" min="1" max="65535" value="80" required/></div>
+                <div class="field"><label>"Health check path"</label><input name="health_check_path" placeholder="/health"/></div>
+            }
+        };
+        let cred_select = |creds: &Vec<Choice>| {
+            let creds = creds.clone();
+            view! {
+                <div class="field"><label>"Git credential"</label>
+                    <select name="git_credential_id"><option value="">"none (public repository)"</option>
+                    {creds.into_iter().map(|(id, n)| view! { <option value=id>{n}</option> }).collect_view()}</select>
+                </div>
+            }
+        };
+        let regs = registries.clone();
         view! {
-            <div class="card"><h2>"New application (Docker image)"</h2>
+            <div class="card"><h2>"New application"</h2>
+                <details open><summary>"Docker image (Docker Hub, GHCR, any registry)"</summary>
                 <form method="post" action="/apps" class="form-row">
-                    {csrf(ctx)}
-                    <div class="field"><label>"Project"</label>
-                        <select name="project_id">{projects.into_iter().map(|p| view! { <option value=p.id>{p.name}</option> }).collect_view()}</select>
-                    </div>
-                    <div class="field"><label>"Name"</label><input name="name" required pattern="[a-z0-9-]{1,48}" placeholder="web"/></div>
+                    {common(ctx, "image")}
                     <div class="field"><label>"Image"</label><input name="image" required placeholder="ghcr.io/org/app:1.0.0"/></div>
-                    <div class="field"><label>"Internal port"</label><input name="internal_port" type="number" min="1" max="65535" value="80" required/></div>
-                    <div class="field"><label>"Health check path"</label><input name="health_check_path" placeholder="/health"/></div>
+                    <div class="field"><label>"Registry credentials"</label>
+                        <select name="registry_id"><option value="">"none (public image)"</option>
+                        {regs.into_iter().map(|(id, n)| view! { <option value=id>{n}</option> }).collect_view()}</select>
+                    </div>
                     <button class="btn" type="submit">"Create"</button>
-                </form>
+                </form></details>
+                <details><summary>"Git repository with a Dockerfile (built on this server)"</summary>
+                <form method="post" action="/apps" class="form-row">
+                    {common(ctx, "git")}
+                    <div class="field"><label>"Repository URL"</label><input name="git_url" required placeholder="https://github.com/org/app.git"/></div>
+                    <div class="field"><label>"Branch"</label><input name="git_branch" placeholder="main"/></div>
+                    {cred_select(&credentials)}
+                    <div class="field"><label>"Dockerfile"</label><input name="dockerfile_path" value="Dockerfile"/></div>
+                    <div class="field"><label>"Build context"</label><input name="build_context" value="."/></div>
+                    <button class="btn" type="submit">"Create"</button>
+                </form></details>
+                <details><summary>"Docker Compose (from a repository or pasted)"</summary>
+                <form method="post" action="/apps" class="form-row">
+                    {common(ctx, "compose")}
+                    <div class="field"><label>"Service that gets the domains"</label><input name="compose_service" required placeholder="web"/></div>
+                    <div class="field"><label>"Repository URL (or paste a file below)"</label><input name="git_url" placeholder="https://github.com/org/app.git"/></div>
+                    <div class="field"><label>"Branch"</label><input name="git_branch" placeholder="main"/></div>
+                    {cred_select(&credentials)}
+                    <div class="field"><label>"Compose file in the repository"</label><input name="compose_file" value="compose.yml"/></div>
+                    <div class="field wide"><label>"Compose file (pasted, images only)"</label><textarea class="pem" name="compose" rows="8" placeholder="services:\n  web:\n    image: nginx:1.27"></textarea></div>
+                    <button class="btn" type="submit">"Create"</button>
+                </form></details>
+                <details><summary>"Dockerfile (pasted)"</summary>
+                <form method="post" action="/apps" class="form-row">
+                    {common(ctx, "dockerfile")}
+                    <div class="field wide"><label>"Dockerfile"</label><textarea class="pem" name="dockerfile" rows="8" required placeholder="FROM nginx:1.27-alpine"></textarea></div>
+                    <button class="btn" type="submit">"Create"</button>
+                </form></details>
+                <p class="muted">"Git credentials and registry logins are managed on the Registries page."</p>
             </div>
         }
     });
@@ -451,6 +536,28 @@ pub fn apps(
         "Applications",
         view! { {form} <div class="card">{list}</div> },
     )
+}
+
+fn source_summary(s: &SourceVm, image: &str) -> String {
+    match s.source_type.as_str() {
+        "image" => image.to_string(),
+        "git" => format!(
+            "{} ({}) · {}",
+            s.git_url,
+            if s.git_branch.is_empty() {
+                "default branch"
+            } else {
+                &s.git_branch
+            },
+            s.dockerfile_path
+        ),
+        "dockerfile" => "pasted Dockerfile".into(),
+        _ if s.git_url.is_empty() => format!("pasted Compose file · service {}", s.compose_service),
+        _ => format!(
+            "{} · {} · service {}",
+            s.git_url, s.compose_file, s.compose_service
+        ),
+    }
 }
 
 pub fn app_detail(ctx: &PageCtx, vm: AppDetailVm) -> String {
@@ -550,26 +657,141 @@ pub fn app_detail(ctx: &PageCtx, vm: AppDetailVm) -> String {
         .map(|v| v.to_string())
         .unwrap_or_default();
     let rp = vm.restart_policy.clone();
+    let src = vm.source.clone();
     let settings = w.then(|| {
         let c = c.clone();
         let policies = ["unless-stopped", "always", "on-failure", "no"]
             .into_iter()
             .map(|p| view! { <option value=p selected=p == rp>{p}</option> })
             .collect_view();
+        let kind = src.source_type.clone();
+        let cred_options = {
+            let cur = src.git_credential_id.clone();
+            let creds = vm.credentials.clone();
+            view! {
+                <option value="">"none (public repository)"</option>
+                {creds.into_iter().map(|(cid, n)| { let sel = cid == cur; view! { <option value=cid selected=sel>{n}</option> } }).collect_view()}
+            }
+        };
+        let source_fields = match kind.as_str() {
+            "image" => {
+                let cur = src.registry_id.clone();
+                let regs = vm.registries.clone();
+                view! {
+                    <div class="field"><label>"Image"</label><input name="image" value=vm.image.clone() required/></div>
+                    <div class="field"><label>"Registry credentials"</label><select name="registry_id">
+                        <option value="">"none (public image)"</option>
+                        {regs.into_iter().map(|(rid, n)| { let sel = rid == cur; view! { <option value=rid selected=sel>{n}</option> } }).collect_view()}
+                    </select></div>
+                }.into_any()
+            }
+            "git" => view! {
+                <div class="field"><label>"Repository URL"</label><input name="git_url" value=src.git_url.clone() required/></div>
+                <div class="field"><label>"Branch"</label><input name="git_branch" value=src.git_branch.clone()/></div>
+                <div class="field"><label>"Git credential"</label><select name="git_credential_id">{cred_options}</select></div>
+                <div class="field"><label>"Dockerfile"</label><input name="dockerfile_path" value=src.dockerfile_path.clone()/></div>
+                <div class="field"><label>"Build context"</label><input name="build_context" value=src.build_context.clone()/></div>
+                <div class="field wide"><label>"Build arguments (KEY=VALUE per line; visible in image history, not for secrets)"</label><textarea class="pem" name="build_args" rows="3">{src.build_args.clone()}</textarea></div>
+            }.into_any(),
+            "dockerfile" => view! {
+                <div class="field wide"><label>"Dockerfile"</label><textarea class="pem" name="dockerfile" rows="10" required>{src.dockerfile_inline.clone()}</textarea></div>
+                <div class="field wide"><label>"Build arguments (KEY=VALUE per line)"</label><textarea class="pem" name="build_args" rows="3">{src.build_args.clone()}</textarea></div>
+            }.into_any(),
+            _ => view! {
+                <div class="field"><label>"Service that gets the domains"</label><input name="compose_service" value=src.compose_service.clone() required/></div>
+                {(!src.git_url.is_empty()).then(|| view! {
+                    <div class="field"><label>"Repository URL"</label><input name="git_url" value=src.git_url.clone() required/></div>
+                    <div class="field"><label>"Branch"</label><input name="git_branch" value=src.git_branch.clone()/></div>
+                    <div class="field"><label>"Git credential"</label><select name="git_credential_id">{cred_options}</select></div>
+                    <div class="field"><label>"Compose file"</label><input name="compose_file" value=src.compose_file.clone()/></div>
+                })}
+                {src.git_url.is_empty().then(|| view! {
+                    <div class="field wide"><label>"Compose file"</label><textarea class="pem" name="compose" rows="12" required>{src.compose_inline.clone()}</textarea></div>
+                })}
+            }.into_any(),
+        };
+        let replicas_field = (kind != "compose").then(|| view! {
+            <div class="field"><label>"Replicas"</label><input name="replicas" type="number" min="1" max="32" value=vm.replicas.to_string() required/></div>
+        });
+        let auto = (kind == "git" || (kind == "compose" && !src.git_url.is_empty())).then(|| {
+            let on = src.auto_deploy;
+            view! { <label class="check"><input type="checkbox" name="auto_deploy" value="1" checked=on/>"Deploy automatically on push (webhook)"</label> }
+        });
         view! {
             <div class="card"><h2>"Configuration"</h2>
                 <form method="post" action=settings_action class="form-row">
                     <input type="hidden" name="_csrf" value=c/>
-                    <div class="field"><label>"Image"</label><input name="image" value=vm.image.clone() required/></div>
+                    <input type="hidden" name="source_type" value=kind.clone()/>
+                    {source_fields}
                     <div class="field"><label>"Internal port"</label><input name="internal_port" type="number" min="1" max="65535" value=vm.internal_port.to_string() required/></div>
-                    <div class="field"><label>"Replicas"</label><input name="replicas" type="number" min="1" max="32" value=vm.replicas.to_string() required/></div>
+                    {replicas_field}
                     <div class="field"><label>"CPU limit (millicores)"</label><input name="cpu_limit_millis" type="number" min="10" value=cpu/></div>
                     <div class="field"><label>"Memory limit (MiB)"</label><input name="memory_limit_mb" type="number" min="16" value=mem/></div>
                     <div class="field"><label>"Health check path"</label><input name="health_check_path" value=hc placeholder="/health"/></div>
                     <div class="field"><label>"Restart policy"</label><select name="restart_policy">{policies}</select></div>
+                    {auto}
                     <button class="btn" type="submit">"Save"</button>
                 </form>
                 <p class="muted">"Changes apply on the next deployment."</p>
+            </div>
+        }
+    });
+    let volume_card = (src.source_type != "compose").then(|| {
+        let rows = vm
+            .volumes
+            .clone()
+            .into_iter()
+            .map(|(name, path)| {
+                let del = format!("/apps/{id}/volumes/{name}/delete");
+                let c = c.clone();
+                view! {
+                    <tr><td class="mono">{name}</td><td class="mono">{path}</td>
+                    <td>{w.then(|| view! { <form class="inline" method="post" action=del><input type="hidden" name="_csrf" value=c/><button class="btn ghost small" type="submit">"Detach"</button></form> })}</td></tr>
+                }
+            })
+            .collect_view();
+        let add = w.then(|| {
+            let action = format!("/apps/{id}/volumes");
+            let c = c.clone();
+            view! {
+                <form method="post" action=action class="form-row" style="margin-top:12px">
+                    <input type="hidden" name="_csrf" value=c/>
+                    <div class="field"><label>"Volume name"</label><input name="name" required pattern="[a-z0-9-]{1,48}" placeholder="data"/></div>
+                    <div class="field"><label>"Mount path"</label><input name="mount_path" required placeholder="/data"/></div>
+                    <button class="btn" type="submit">"Add volume"</button>
+                </form>
+            }
+        });
+        view! {
+            <div class="card"><h2>"Persistent storage"</h2>
+                <p class="muted">"Named Docker volumes survive redeploys. During a zero-downtime switch the old and new containers share the volume for the drain period."</p>
+                <table><thead><tr><th>"Volume"</th><th>"Mount path"</th><th></th></tr></thead><tbody>{rows}</tbody></table>
+                {add}
+            </div>
+        }
+    });
+    let webhook_card = vm.webhook.clone().map(|wh| {
+        let rotate = w.then(|| {
+            let action = format!("/apps/{id}/webhook/rotate");
+            let c = c.clone();
+            view! { <form class="inline" method="post" action=action><input type="hidden" name="_csrf" value=c/><button class="btn ghost small" type="submit">"Generate new secret"</button></form> }
+        });
+        let is_image = src.source_type == "image";
+        view! {
+            <div class="card"><h2>"Webhooks"</h2>
+                {(!is_image).then(|| view! {
+                    <p class="muted">"GitHub: repository Settings → Webhooks → payload URL below, content type application/json, the secret below, push events."</p>
+                    <dl class="kv">
+                        <dt>"GitHub URL"</dt><dd class="mono">{wh.github_url.clone()}</dd>
+                        <dt>"GitLab URL"</dt><dd class="mono">{wh.gitlab_url.clone()}</dd>
+                    </dl>
+                })}
+                {is_image.then(|| view! {
+                    <p class="muted">"Prebuilt images: after CI pushes an image, POST {\"image\": \"repo@sha256:…\"} to this URL with the signature headers described in the documentation."</p>
+                    <dl class="kv"><dt>"Deploy URL"</dt><dd class="mono">{wh.deploy_url.clone()}</dd></dl>
+                })}
+                <dl class="kv"><dt>"Secret"</dt><dd><details><summary>"show"</summary><span class="mono">{wh.secret.clone()}</span></details></dd></dl>
+                {rotate}
             </div>
         }
     });
@@ -617,7 +839,7 @@ pub fn app_detail(ctx: &PageCtx, vm: AppDetailVm) -> String {
             <div class="form-row" style="justify-content:space-between">
                 <dl class="kv">
                     <dt>"Project"</dt><dd>{vm.project_name}</dd>
-                    <dt>"Image"</dt><dd class="mono">{vm.image.clone()}</dd>
+                    <dt>"Source"</dt><dd class="mono">{source_summary(&vm.source, &vm.image)}</dd>
                     <dt>"Port / replicas"</dt><dd>{vm.internal_port}" / "{vm.replicas}</dd>
                     <dt>"Current deployment"</dt><dd>{match current { Some(v) => v.into_any(), None => view! { <span class="muted">"none"</span> }.into_any() }}</dd>
                 </dl>
@@ -625,6 +847,8 @@ pub fn app_detail(ctx: &PageCtx, vm: AppDetailVm) -> String {
             </div>
         </div>
         {settings}
+        {webhook_card}
+        {volume_card}
         <div class="grid cols-2">
             <div class="card"><h2>"Environment variables"</h2>
                 <table><thead><tr><th>"Key"</th><th>"Value"</th><th></th></tr></thead><tbody>{env_rows}</tbody></table>
@@ -867,5 +1091,107 @@ pub fn not_found(ctx: &PageCtx) -> String {
         ctx,
         "Not found",
         view! { <div class="card"><p>"The requested resource does not exist."</p></div> },
+    )
+}
+
+// ------------------------------------------------------------------ registries and Git credentials
+
+#[derive(Clone, Debug)]
+pub struct RegistryRow {
+    pub id: String,
+    pub name: String,
+    pub server: String,
+    pub username: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct GitCredentialRow {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub username: String,
+}
+
+pub fn registries(
+    ctx: &PageCtx,
+    regs: Vec<RegistryRow>,
+    creds: Vec<GitCredentialRow>,
+    can_admin: bool,
+) -> String {
+    let c = ctx.csrf.clone();
+    let reg_rows = regs
+        .into_iter()
+        .map(|r| {
+            let del = format!("/registries/{}/delete", r.id);
+            let c = c.clone();
+            view! {
+                <tr><td>{r.name}</td><td class="mono">{r.server}</td><td class="mono">{r.username}</td>
+                <td>{can_admin.then(|| view! { <form class="inline" method="post" action=del><input type="hidden" name="_csrf" value=c/><button class="btn ghost small" type="submit">"Remove"</button></form> })}</td></tr>
+            }
+        })
+        .collect_view();
+    let cred_rows = creds
+        .into_iter()
+        .map(|r| {
+            let del = format!("/git-credentials/{}/delete", r.id);
+            let c = c.clone();
+            let kind = if r.kind == "ssh" { "SSH deploy key" } else { "access token" };
+            view! {
+                <tr><td>{r.name}</td><td>{kind}</td><td class="mono">{r.username}</td>
+                <td>{can_admin.then(|| view! { <form class="inline" method="post" action=del><input type="hidden" name="_csrf" value=c/><button class="btn ghost small" type="submit">"Remove"</button></form> })}</td></tr>
+            }
+        })
+        .collect_view();
+    let forms = can_admin.then(|| {
+        let c1 = c.clone();
+        let c2 = c.clone();
+        let c3 = c.clone();
+        view! {
+            <div class="grid cols-2">
+            <div class="card"><h2>"Add registry login"</h2>
+                <form method="post" action="/registries" class="form-row">
+                    <input type="hidden" name="_csrf" value=c1/>
+                    <div class="field"><label>"Name"</label><input name="name" required placeholder="ghcr"/></div>
+                    <div class="field"><label>"Server"</label><input name="server" required placeholder="ghcr.io"/></div>
+                    <div class="field"><label>"Username"</label><input name="username" required/></div>
+                    <div class="field"><label>"Password or token"</label><input name="password" type="password" autocomplete="off" required/></div>
+                    <button class="btn" type="submit">"Save"</button>
+                </form>
+                <p class="muted">"For GHCR use a token with read:packages. The password is stored encrypted and is never shown again."</p>
+            </div>
+            <div class="card"><h2>"Add Git credential"</h2>
+                <form method="post" action="/git-credentials" class="form-row">
+                    <input type="hidden" name="_csrf" value=c2/>
+                    <input type="hidden" name="kind" value="token"/>
+                    <div class="field"><label>"Name"</label><input name="name" required placeholder="github-token"/></div>
+                    <div class="field"><label>"Username (optional)"</label><input name="username" placeholder="x-access-token"/></div>
+                    <div class="field"><label>"Access token"</label><input name="secret" type="password" autocomplete="off" required/></div>
+                    <button class="btn" type="submit">"Save token"</button>
+                </form>
+                <form method="post" action="/git-credentials" class="form-row" style="margin-top:12px">
+                    <input type="hidden" name="_csrf" value=c3/>
+                    <input type="hidden" name="kind" value="ssh"/>
+                    <div class="field"><label>"Name"</label><input name="name" required placeholder="deploy-key"/></div>
+                    <div class="field wide"><label>"SSH private key"</label><textarea class="pem" name="secret" rows="5" required placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></div>
+                    <div class="field wide"><label>"Extra known_hosts lines (GitHub and GitLab are built in)"</label><textarea class="pem" name="known_hosts" rows="2" placeholder="git.example.com ssh-ed25519 AAAA…"></textarea></div>
+                    <button class="btn" type="submit">"Save deploy key"</button>
+                </form>
+                <p class="muted">"GitHub: a fine-grained token with Contents: read, or a deploy key. GitLab: a project access token with read_repository."</p>
+            </div>
+            </div>
+        }
+    });
+    layout(
+        ctx,
+        "Registries",
+        view! {
+            <div class="card"><h2>"Registry logins"</h2>
+                <table><thead><tr><th>"Name"</th><th>"Server"</th><th>"Username"</th><th></th></tr></thead><tbody>{reg_rows}</tbody></table>
+            </div>
+            <div class="card"><h2>"Git credentials"</h2>
+                <table><thead><tr><th>"Name"</th><th>"Type"</th><th>"Username"</th><th></th></tr></thead><tbody>{cred_rows}</tbody></table>
+            </div>
+            {forms}
+        },
     )
 }

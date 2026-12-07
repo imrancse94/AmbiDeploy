@@ -17,7 +17,8 @@ Both run the built-in Pingora proxy on ports 80/443 and bind the dashboard to
 | Memory | 1 GiB minimum (checked by the installer); 2 GiB or more recommended |
 | Disk | 5 GiB free on `/` minimum (checked by the installer) |
 | Ports | 80 and 443 free for the proxy; 8000 free on localhost |
-| Docker | Docker Engine with Compose v2. The installer can install it (`--install-docker`) |
+| Docker | Docker Engine with the Compose v2 and Buildx plugins. The installer can install them (`--install-docker`) |
+| Git | `git` and `openssh-client`, for Git and Compose applications (installed with `--install-docker`) |
 
 No Rust toolchain or compiler is needed on the server.
 
@@ -86,10 +87,10 @@ that a new binary takes effect.
 
 | Option | Effect |
 |---|---|
-| `--install-docker` | Install Docker Engine, Compose and Buildx from Docker's official apt repository if missing |
+| `--install-docker` | Install Docker Engine, Compose and Buildx from Docker's official apt repository, and `git` and `openssh-client` from the distribution, if missing |
 | `--port 8000` | Dashboard port (always bound to 127.0.0.1) |
 | `--http-port 80` / `--https-port 443` | Proxy ports |
-| `--domain deploy.example.com` | Public dashboard domain recorded in the config |
+| `--domain deploy.example.com` | Public hostname of this server. The proxy serves the webhook endpoints there with an automatic certificate, so GitHub and GitLab can trigger deployments. The dashboard stays private (see below) |
 | `--external-proxy` | Do not run the built-in proxy |
 | `--dry-run` | Print every action without changing anything |
 | `--non-interactive` | Never prompt |
@@ -121,6 +122,29 @@ sudo ambideploy restart       # application containers keep running
 
 Configuration: `/opt/ambideploy/config/ambideploy.toml`. Unknown keys are
 rejected. Restart the services after editing.
+
+### Public webhooks and dashboard
+
+With `--domain deploy.example.com` (`core.public_domain` in the config), the
+proxy forwards `https://deploy.example.com/api/v1/webhooks/...` to the
+control plane, with an automatic certificate. Nothing else on that domain
+reaches the control plane. The dashboard stays on `127.0.0.1:8000`.
+
+To serve the whole dashboard on that domain, add this to `ambideploy.toml`
+and restart the services:
+
+```toml
+[core]
+public_domain = "deploy.example.com"
+public_dashboard = true
+public_url = "https://deploy.example.com"
+```
+
+Login attempts are rate limited per user and per client IP. The proxy passes
+the real client IP to the control plane. Exposing the dashboard is optional:
+the SSH tunnel remains the safer default. In Docker Compose installations,
+core runs on the host network and the proxy on a bridge network, so the
+public route to the control plane is not available yet.
 
 ### HTTPS certificates
 
@@ -203,7 +227,7 @@ Services:
 | Service | Runs as | Network | Has |
 |---|---|---|---|
 | `init` | root, one-shot | none | Creates secrets and gives each service only its own |
-| `worker` | uid 0, no capabilities | none | **The Docker socket** (the only service with it) |
+| `worker` | uid 0, no capabilities | `ambideploy-worker-egress` bridge, outbound only (Git clones), no published ports | **The Docker socket** (the only service with it), the Docker CLI with the buildx and compose plugins, and git |
 | `core` | uid 10001 | host, bound to 127.0.0.1:8000 | Database, master key |
 | `proxy` | uid 10001 | `ambideploy-ingress` bridge, ports 80/443 | Only the proxy token |
 

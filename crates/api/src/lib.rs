@@ -12,6 +12,7 @@ pub mod service;
 pub mod state;
 pub mod tls;
 pub mod ui;
+pub mod webhook;
 pub mod worker_client;
 
 use std::net::SocketAddr;
@@ -99,11 +100,14 @@ pub async fn make_state(
         proxy_seen: watch::channel(0).0,
         engine_wake: Notify::new(),
         proxy_admin: Some((cfg.proxy.admin_socket.clone(), opts.proxy_token)),
-        secure_cookies: cfg
-            .core
-            .public_url
-            .as_deref()
-            .is_some_and(|u| u.starts_with("https://")),
+        // Secure cookies only when the dashboard itself is served over
+        // HTTPS; an SSH-tunnelled http://127.0.0.1 dashboard needs plain ones.
+        secure_cookies: (cfg.core.public_domain.is_none() || cfg.core.public_dashboard)
+            && cfg
+                .core
+                .public_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("https://")),
         max_drain_secs: 300,
         tls: tls::TlsHub::default(),
         secrets: opts.secret_box,

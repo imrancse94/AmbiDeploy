@@ -25,6 +25,8 @@ thiserror.workspace = true
 base64.workspace = true
 
 [dev-dependencies]
+sqlx.workspace = true
+ambideploy-worker.workspace = true
 tower = { workspace = true }
 http-body-util.workspace = true
 rcgen.workspace = true

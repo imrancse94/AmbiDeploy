@@ -23,11 +23,72 @@ pub struct ProjectInput {
     pub description: String,
 }
 
+/// Build arguments as a JSON object, or as `KEY=VALUE` lines (forms).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum BuildArgsInput {
+    Map(std::collections::BTreeMap<String, String>),
+    Lines(String),
+}
+
+impl BuildArgsInput {
+    pub fn to_map(&self) -> ApiResult<std::collections::BTreeMap<String, String>> {
+        match self {
+            Self::Map(m) => Ok(m.clone()),
+            Self::Lines(t) => {
+                let mut m = std::collections::BTreeMap::new();
+                for line in t
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                {
+                    let (k, v) = line.split_once('=').ok_or_else(|| {
+                        ApiError::BadRequest(format!("build argument '{line}' must be KEY=VALUE"))
+                    })?;
+                    m.insert(k.trim().to_string(), v.to_string());
+                }
+                Ok(m)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AppInput {
     pub project_id: Option<String>,
     pub name: Option<String>,
-    pub image: String,
+    /// `image` (default), `git`, `dockerfile` or `compose`.
+    #[serde(default = "default_source")]
+    pub source_type: String,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub registry_id: Option<String>,
+    #[serde(default)]
+    pub git_url: Option<String>,
+    #[serde(default)]
+    pub git_branch: Option<String>,
+    #[serde(default)]
+    pub git_credential_id: Option<String>,
+    #[serde(default)]
+    pub build_context: Option<String>,
+    #[serde(default)]
+    pub dockerfile_path: Option<String>,
+    /// Inline Dockerfile (`dockerfile` source).
+    #[serde(default)]
+    pub dockerfile: Option<String>,
+    #[serde(default)]
+    pub build_args: Option<BuildArgsInput>,
+    /// Inline Compose file (`compose` source without a repository).
+    #[serde(default)]
+    pub compose: Option<String>,
+    #[serde(default)]
+    pub compose_file: Option<String>,
+    /// Compose service that receives the application's domains.
+    #[serde(default)]
+    pub compose_service: Option<String>,
+    #[serde(default = "yes")]
+    pub auto_deploy: bool,
     pub internal_port: i64,
     #[serde(default = "one")]
     pub replicas: i64,
@@ -43,6 +104,15 @@ pub struct AppInput {
 
 fn one() -> i64 {
     1
+}
+fn default_source() -> String {
+    "image".into()
+}
+fn non_empty(v: &Option<String>) -> Option<String> {
+    v.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 fn default_restart() -> String {
     "unless-stopped".into()
@@ -120,9 +190,14 @@ pub async fn delete_project(state: &AppState, u: &AuthUser, id: &str) -> ApiResu
     Ok(())
 }
 
-fn app_fields(input: &AppInput) -> ApiResult<(String, Option<String>)> {
-    let image = input.image.trim().to_string();
-    validate_image_ref(&image)?;
+/// Validate an application definition and turn it into a database row.
+async fn app_row(
+    state: &AppState,
+    input: &AppInput,
+    project_id: String,
+    name: String,
+) -> ApiResult<NewApplication> {
+    use ambideploy_core::source as src;
     if !(1..=65535).contains(&input.internal_port) {
         return Err(ApiError::BadRequest("internal port must be 1-65535".into()));
     }
@@ -151,12 +226,7 @@ fn app_fields(input: &AppInput) -> ApiResult<(String, Option<String>)> {
     ) {
         return Err(ApiError::BadRequest("invalid restart policy".into()));
     }
-    let hc = input
-        .health_check_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(str::to_string);
+    let hc = non_empty(&input.health_check_path);
     if let Some(p) = &hc
         && (!p.starts_with('/')
             || p.len() > 256
@@ -166,7 +236,127 @@ fn app_fields(input: &AppInput) -> ApiResult<(String, Option<String>)> {
             "health check path must start with '/' and contain no spaces".into(),
         ));
     }
-    Ok((image, hc))
+
+    let registry_id = non_empty(&input.registry_id);
+    if let Some(r) = &registry_id {
+        state
+            .db
+            .get_registry(r)
+            .await?
+            .ok_or_else(|| ApiError::BadRequest("registry not found".into()))?;
+    }
+    let git_credential_id = non_empty(&input.git_credential_id);
+    if let Some(c) = &git_credential_id {
+        state
+            .db
+            .get_git_credential(c)
+            .await?
+            .ok_or_else(|| ApiError::BadRequest("Git credential not found".into()))?;
+    }
+    let build_context = non_empty(&input.build_context).unwrap_or_else(|| ".".into());
+    let dockerfile_path = non_empty(&input.dockerfile_path).unwrap_or_else(|| "Dockerfile".into());
+    let compose_file = non_empty(&input.compose_file).unwrap_or_else(|| "compose.yml".into());
+    src::validate_repo_path(&build_context)?;
+    src::validate_repo_path(&dockerfile_path)?;
+    src::validate_repo_path(&compose_file)?;
+    let build_args = match &input.build_args {
+        Some(b) => b.to_map()?,
+        None => Default::default(),
+    };
+    if build_args.len() > 128 {
+        return Err(ApiError::BadRequest("at most 128 build arguments".into()));
+    }
+    for (k, v) in &build_args {
+        src::validate_build_arg(k, v)?;
+    }
+
+    let mut row = NewApplication {
+        project_id,
+        name,
+        source_type: input.source_type.clone(),
+        image: None,
+        registry_id,
+        git_url: None,
+        git_branch: None,
+        git_credential_id,
+        build_context,
+        dockerfile_path,
+        dockerfile_inline: None,
+        build_args: serde_json::to_string(&build_args).unwrap_or_else(|_| "{}".into()),
+        compose_inline: None,
+        compose_file,
+        compose_service: None,
+        auto_deploy: input.auto_deploy,
+        internal_port: input.internal_port,
+        replicas: input.replicas,
+        cpu_limit_millis: input.cpu_limit_millis,
+        memory_limit_mb: input.memory_limit_mb,
+        health_check_path: hc,
+        restart_policy: input.restart_policy.clone(),
+    };
+    let git = |row: &mut NewApplication| -> ApiResult<()> {
+        let url = non_empty(&input.git_url)
+            .ok_or_else(|| ApiError::BadRequest("git_url is required".into()))?;
+        src::validate_git_url(&url)?;
+        let branch = non_empty(&input.git_branch);
+        if let Some(b) = &branch {
+            src::validate_git_ref(b)?;
+        }
+        row.git_url = Some(url);
+        row.git_branch = branch;
+        Ok(())
+    };
+    match input.source_type.as_str() {
+        "image" => {
+            let image = non_empty(&input.image)
+                .ok_or_else(|| ApiError::BadRequest("image is required".into()))?;
+            validate_image_ref(&image)?;
+            row.image = Some(image);
+        }
+        "git" => git(&mut row)?,
+        "dockerfile" => {
+            let d = input.dockerfile.clone().unwrap_or_default();
+            if d.trim().is_empty() || d.len() > ambideploy_core::worker_api::MAX_INLINE_DOCKERFILE {
+                return Err(ApiError::BadRequest(
+                    "dockerfile must be 1 byte to 64 KiB".into(),
+                ));
+            }
+            row.dockerfile_inline = Some(d);
+        }
+        "compose" => {
+            match input
+                .compose
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            {
+                Some(c) => {
+                    ambideploy_core::compose::validate_compose(c, false)
+                        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+                    row.compose_inline = Some(input.compose.clone().unwrap_or_default());
+                }
+                None => git(&mut row)?,
+            }
+            let svc = non_empty(&input.compose_service).ok_or_else(|| {
+                ApiError::BadRequest(
+                    "compose_service (the service that gets the domains) is required".into(),
+                )
+            })?;
+            ambideploy_core::compose::validate_service_name(&svc)?;
+            if row.replicas != 1 {
+                return Err(ApiError::BadRequest(
+                    "Compose applications run one copy of each service; set replicas to 1".into(),
+                ));
+            }
+            row.compose_service = Some(svc);
+        }
+        other => {
+            return Err(ApiError::BadRequest(format!(
+                "unknown source_type '{other}' (image, git, dockerfile or compose)"
+            )));
+        }
+    }
+    Ok(row)
 }
 
 pub async fn create_app(state: &AppState, u: &AuthUser, input: AppInput) -> ApiResult<Application> {
@@ -182,24 +372,18 @@ pub async fn create_app(state: &AppState, u: &AuthUser, input: AppInput) -> ApiR
         .get_project(&project_id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    let (image, hc) = app_fields(&input)?;
-    let app = state
-        .db
-        .create_application(&NewApplication {
-            project_id,
-            name,
-            image,
-            registry_id: None,
-            internal_port: input.internal_port,
-            replicas: input.replicas,
-            cpu_limit_millis: input.cpu_limit_millis,
-            memory_limit_mb: input.memory_limit_mb,
-            health_check_path: hc,
-            restart_policy: input.restart_policy,
-        })
-        .await?;
+    let row = app_row(state, &input, project_id, name).await?;
+    let app = state.db.create_application(&row).await?;
+    if app.source_type != "image" {
+        // Every buildable app gets a webhook secret up front.
+        let _ = rotate_webhook_secret_inner(state, &app.id).await?;
+    }
     audit(state, u, "application.create", &app.id).await;
-    Ok(app)
+    state
+        .db
+        .get_application(&app.id)
+        .await?
+        .ok_or(ApiError::NotFound)
 }
 
 pub async fn update_app(
@@ -214,27 +398,52 @@ pub async fn update_app(
         .get_application(id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    let (image, hc) = app_fields(&input)?;
-    let app = state
-        .db
-        .update_application(
-            id,
-            &NewApplication {
-                project_id: existing.project_id,
-                name: existing.name,
-                image,
-                registry_id: existing.registry_id,
-                internal_port: input.internal_port,
-                replicas: input.replicas,
-                cpu_limit_millis: input.cpu_limit_millis,
-                memory_limit_mb: input.memory_limit_mb,
-                health_check_path: hc,
-                restart_policy: input.restart_policy,
-            },
-        )
-        .await?;
+    if input.source_type != existing.source_type {
+        return Err(ApiError::BadRequest(
+            "the source type of an application cannot be changed; create a new application".into(),
+        ));
+    }
+    let row = app_row(state, &input, existing.project_id, existing.name).await?;
+    let app = state.db.update_application(id, &row).await?;
     audit(state, u, "application.update", id).await;
     Ok(app)
+}
+
+/// Generate a new webhook secret. Returns the plain secret, shown once.
+async fn rotate_webhook_secret_inner(state: &AppState, app_id: &str) -> ApiResult<String> {
+    let secret = ambideploy_security::random_token(32);
+    let enc = state
+        .secrets
+        .encrypt(secret.as_bytes(), &format!("webhook:{app_id}"))
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    state.db.set_webhook_secret(app_id, Some(&enc)).await?;
+    Ok(secret)
+}
+
+pub async fn rotate_webhook_secret(
+    state: &AppState,
+    u: &AuthUser,
+    app_id: &str,
+) -> ApiResult<String> {
+    u.require_write()?;
+    state
+        .db
+        .get_application(app_id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let s = rotate_webhook_secret_inner(state, app_id).await?;
+    audit(state, u, "application.webhook_secret", app_id).await;
+    Ok(s)
+}
+
+/// The current webhook secret, for display to users who can deploy.
+pub fn webhook_secret(state: &AppState, app: &Application) -> Option<String> {
+    app.webhook_secret_enc.as_deref().and_then(|e| {
+        state
+            .secrets
+            .decrypt_string(e, &format!("webhook:{}", app.id))
+            .ok()
+    })
 }
 
 pub async fn delete_app(state: &AppState, u: &AuthUser, id: &str) -> ApiResult<()> {
@@ -417,16 +626,47 @@ pub async fn deploy(
         .get_application(app_id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    let image = app
-        .image
-        .clone()
-        .ok_or_else(|| ApiError::BadRequest("application has no image".into()))?;
+    let d = enqueue_for_app(state, &app, trigger, Some(&u.user.id), None, None).await?;
+    audit(state, u, "deployment.create", &d.id).await;
+    Ok(d)
+}
+
+/// Queue a deployment of the application's configured source. `commit`
+/// pins a Git build to one commit (webhooks); `image` overrides the image
+/// of an image application (prebuilt-image webhooks).
+pub async fn enqueue_for_app(
+    state: &AppState,
+    app: &Application,
+    trigger: &str,
+    user_id: Option<&str>,
+    commit: Option<&str>,
+    image: Option<&str>,
+) -> ApiResult<Deployment> {
+    let label = match app.source_type.as_str() {
+        "image" => image
+            .map(str::to_string)
+            .or(app.image.clone())
+            .ok_or_else(|| ApiError::BadRequest("application has no image".into()))?,
+        "git" | "compose" if app.git_url.is_some() => format!(
+            "git:{}",
+            app.git_branch.as_deref().unwrap_or("default branch")
+        ),
+        "compose" => "compose".into(),
+        _ => "dockerfile".into(),
+    };
     let d = state
         .db
-        .enqueue_deployment(&app.id, &image, trigger, None, Some(&u.user.id))
+        .enqueue_deployment_at(
+            &app.id,
+            &label,
+            trigger,
+            None,
+            user_id,
+            app.git_branch.as_deref(),
+            commit,
+        )
         .await?;
     state.engine_wake.notify_one();
-    audit(state, u, "deployment.create", &d.id).await;
     Ok(d)
 }
 
@@ -487,4 +727,238 @@ pub async fn cancel(state: &AppState, u: &AuthUser, deployment_id: &str) -> ApiR
     state.db.request_cancel(deployment_id).await?;
     audit(state, u, "deployment.cancel", deployment_id).await;
     Ok(())
+}
+
+// ---------------------------------------------------------------- registries & Git credentials
+
+#[derive(Debug, Deserialize)]
+pub struct RegistryInput {
+    pub name: String,
+    pub server: String,
+    pub username: String,
+    pub password: String,
+}
+
+fn validate_label(name: &str, what: &str) -> ApiResult<()> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(ApiError::BadRequest(format!(
+            "{what} name must be 1-64 letters, digits, '-', '_' or '.'"
+        )));
+    }
+    Ok(())
+}
+
+pub async fn create_registry(
+    state: &AppState,
+    u: &AuthUser,
+    i: RegistryInput,
+) -> ApiResult<ambideploy_database::Registry> {
+    u.require_admin()?;
+    let name = i.name.trim();
+    validate_label(name, "registry")?;
+    let server = i
+        .server
+        .trim()
+        .trim_start_matches("https://")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if server.is_empty()
+        || server.len() > 253
+        || !server
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'/'))
+    {
+        return Err(ApiError::BadRequest(
+            "server must be a registry host such as ghcr.io or registry.gitlab.com".into(),
+        ));
+    }
+    let user = i.username.trim();
+    if user.is_empty() || user.len() > 256 || user.bytes().any(|b| b.is_ascii_control()) {
+        return Err(ApiError::BadRequest("username is required".into()));
+    }
+    if i.password.is_empty() || i.password.len() > 4096 {
+        return Err(ApiError::BadRequest("password or token is required".into()));
+    }
+    let id = ambideploy_database::new_id();
+    let enc = state
+        .secrets
+        .encrypt(i.password.as_bytes(), &format!("registry:{id}"))
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let r = state
+        .db
+        .insert_registry(&id, name, &server, user, &enc)
+        .await?;
+    audit(state, u, "registry.create", &r.name).await;
+    Ok(r)
+}
+
+pub async fn delete_registry(state: &AppState, u: &AuthUser, id: &str) -> ApiResult<()> {
+    u.require_admin()?;
+    state.db.delete_registry(id).await?;
+    audit(state, u, "registry.delete", id).await;
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GitCredentialInput {
+    pub name: String,
+    /// `token` or `ssh`.
+    pub kind: String,
+    #[serde(default)]
+    pub username: String,
+    pub secret: String,
+    #[serde(default)]
+    pub known_hosts: String,
+}
+
+pub async fn create_git_credential(
+    state: &AppState,
+    u: &AuthUser,
+    i: GitCredentialInput,
+) -> ApiResult<ambideploy_database::GitCredential> {
+    u.require_admin()?;
+    let name = i.name.trim();
+    validate_label(name, "credential")?;
+    let username = i.username.trim();
+    if username.len() > 128
+        || username
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b':' || b == b' ')
+    {
+        return Err(ApiError::BadRequest("invalid username".into()));
+    }
+    let secret = i.secret.trim().replace("\r\n", "\n");
+    match i.kind.as_str() {
+        "token" => {
+            if secret.is_empty()
+                || secret.len() > 1024
+                || secret
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                return Err(ApiError::BadRequest("the access token is invalid".into()));
+            }
+        }
+        "ssh" => {
+            if !(secret.starts_with("-----BEGIN ") && secret.contains("PRIVATE KEY-----"))
+                || secret.len() > 16 * 1024
+            {
+                return Err(ApiError::BadRequest(
+                    "paste an unencrypted SSH private key (-----BEGIN OPENSSH PRIVATE KEY-----)"
+                        .into(),
+                ));
+            }
+            if secret.contains("ENCRYPTED") {
+                return Err(ApiError::BadRequest(
+                    "passphrase-protected keys are not supported; create a dedicated deploy key"
+                        .into(),
+                ));
+            }
+        }
+        _ => return Err(ApiError::BadRequest("kind must be token or ssh".into())),
+    }
+    let known_hosts = i.known_hosts.trim();
+    if known_hosts.len() > 16 * 1024 {
+        return Err(ApiError::BadRequest("known_hosts is too long".into()));
+    }
+    for line in known_hosts
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 || !parts[1].starts_with("ssh-") && !parts[1].starts_with("ecdsa-") {
+            return Err(ApiError::BadRequest(format!(
+                "known_hosts line is not '<host> <key-type> <key>': {line}"
+            )));
+        }
+    }
+    let id = ambideploy_database::new_id();
+    let enc = state
+        .secrets
+        .encrypt(secret.as_bytes(), &format!("git-credential:{id}"))
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let c = state
+        .db
+        .insert_git_credential(&id, name, &i.kind, username, &enc, known_hosts)
+        .await?;
+    audit(state, u, "git_credential.create", &c.name).await;
+    Ok(c)
+}
+
+pub async fn delete_git_credential(state: &AppState, u: &AuthUser, id: &str) -> ApiResult<()> {
+    u.require_admin()?;
+    state.db.delete_git_credential(id).await?;
+    audit(state, u, "git_credential.delete", id).await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- volumes
+
+#[derive(Debug, Deserialize)]
+pub struct VolumeInput {
+    pub name: String,
+    pub mount_path: String,
+}
+
+pub async fn add_volume(
+    state: &AppState,
+    u: &AuthUser,
+    app_id: &str,
+    i: VolumeInput,
+) -> ApiResult<ambideploy_database::AppVolume> {
+    u.require_write()?;
+    let app = state
+        .db
+        .get_application(app_id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    if app.source_type == "compose" {
+        return Err(ApiError::BadRequest(
+            "Compose applications declare volumes in the Compose file".into(),
+        ));
+    }
+    let name = i.name.trim();
+    let path = i.mount_path.trim();
+    ambideploy_core::source::validate_volume_name(name)?;
+    ambideploy_core::source::validate_mount_path(path)?;
+    let v = state.db.add_volume(app_id, name, path).await?;
+    audit(state, u, "volume.add", &format!("{app_id}:{name}")).await;
+    Ok(v)
+}
+
+/// Detach a volume from the application. The Docker volume and its data
+/// are kept.
+pub async fn delete_volume(
+    state: &AppState,
+    u: &AuthUser,
+    app_id: &str,
+    name: &str,
+) -> ApiResult<()> {
+    u.require_write()?;
+    state.db.delete_volume(app_id, name).await?;
+    audit(state, u, "volume.detach", &format!("{app_id}:{name}")).await;
+    Ok(())
+}
+
+/// Base URL users and webhooks reach the control plane at: the configured
+/// public URL, else the request's Host.
+pub fn public_base(state: &AppState, headers: &axum::http::HeaderMap) -> String {
+    if let Some(u) = &state.cfg.core.public_url {
+        return u.trim_end_matches('/').to_string();
+    }
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .filter(|h| {
+            h.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+        })
+        .unwrap_or("localhost:8000");
+    format!("http://{host}")
 }

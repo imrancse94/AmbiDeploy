@@ -52,6 +52,59 @@ pub struct Application {
     pub current_deployment_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub git_url: Option<String>,
+    pub git_branch: Option<String>,
+    pub git_credential_id: Option<String>,
+    pub build_context: String,
+    pub dockerfile_path: String,
+    pub dockerfile_inline: Option<String>,
+    /// JSON object of build arguments.
+    pub build_args: String,
+    pub compose_inline: Option<String>,
+    pub compose_file: String,
+    pub compose_service: Option<String>,
+    #[serde(skip)]
+    pub webhook_secret_enc: Option<String>,
+    pub auto_deploy: bool,
+}
+
+impl Application {
+    pub fn build_arg_list(&self) -> Vec<(String, String)> {
+        serde_json::from_str::<std::collections::BTreeMap<String, String>>(&self.build_args)
+            .map(|m| m.into_iter().collect())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct GitCredential {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub username: String,
+    #[serde(skip)]
+    pub secret_enc: String,
+    pub known_hosts: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct Registry {
+    pub id: String,
+    pub name: String,
+    pub server: String,
+    pub username: String,
+    #[serde(skip)]
+    pub password_enc: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct AppVolume {
+    pub app_id: String,
+    pub name: String,
+    pub mount_path: String,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -78,6 +131,8 @@ pub struct Deployment {
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
+    pub commit_sha: Option<String>,
+    pub source_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, FromRow)]

@@ -184,6 +184,31 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
             return Err("Docker Engine not found. Re-run with --install-docker to install it from Docker's official repository".into());
         }
         install_docker(&p, &distro)?;
+    } else if (!compose || !buildx) && o.install_docker {
+        // Docker from Docker's repository: add the missing plugins.
+        p.run(
+            "apt-get",
+            &[
+                "install",
+                "-y",
+                "docker-buildx-plugin",
+                "docker-compose-plugin",
+            ],
+        )?;
+    } else if !compose || !buildx {
+        println!(
+            "     warning: without the buildx and compose plugins, Dockerfile and Compose applications cannot be deployed (image applications work)"
+        );
+    }
+    let git = ok("git", &["--version"]);
+    let ssh = ok("ssh", &["-V"]);
+    println!("     git: {git}, ssh: {ssh}");
+    if (!git || !ssh) && o.install_docker {
+        p.run("apt-get", &["install", "-y", "git", "openssh-client"])?;
+    } else if !git || !ssh {
+        println!(
+            "     warning: git and ssh are needed to deploy from Git repositories (apt-get install git openssh-client)"
+        );
     }
 
     // 7. ports
@@ -222,7 +247,9 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
         .parse()
         .map_err(|e| format!("{e}"))?;
     cfg.proxy.enabled = !o.external_proxy;
-    cfg.core.public_url = o.domain.as_ref().map(|d| format!("http://{d}"));
+    cfg.core.public_url = o.domain.as_ref().map(|d| format!("https://{d}"));
+    // The proxy serves the webhook endpoints (not the dashboard) on --domain.
+    cfg.core.public_domain = o.domain.clone();
     for d in [
         cfg.data_dir(),
         cfg.secrets_dir(),
@@ -230,6 +257,7 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
         cfg.backups_dir(),
         cfg.logs_dir(),
         cfg.proxy_state_dir(),
+        cfg.worker_dir(),
         o.base_dir.join("bin"),
         o.base_dir.join("config"),
     ] {
@@ -373,6 +401,13 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
             &cfg.proxy_state_dir().display().to_string(),
         ],
     )?;
+    // Git checkouts and builds: worker only.
+    let wd = cfg.worker_dir().display().to_string();
+    p.run(
+        "chown",
+        &["-R", &format!("{WORKER_USER}:{WORKER_USER}"), &wd],
+    )?;
+    p.run("chmod", &["0700", &wd])?;
 
     // 15-18. database + services
     p.step("Initializing database and starting services");
@@ -528,7 +563,7 @@ fn hardening(base: &str) -> String {
 
 pub fn unit_worker(bin: &str, cfg: &str, base: &str) -> String {
     format!(
-        "[Unit]\nDescription=AmbiDeploy privileged Docker worker\nAfter=docker.service network-online.target\nRequires=docker.service\n\n[Service]\nType=simple\nUser={WORKER_USER}\nGroup={IPC_GROUP}\nSupplementaryGroups=docker\nExecStart={bin} serve worker --config {cfg}\nRestart=always\nRestartSec=2\nUMask=0007\nMemoryMax=256M\n{}ReadWritePaths=/run/ambideploy /var/run/docker.sock\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=AmbiDeploy privileged Docker worker\nAfter=docker.service network-online.target\nRequires=docker.service\n\n[Service]\nType=simple\nUser={WORKER_USER}\nGroup={IPC_GROUP}\nSupplementaryGroups=docker\nExecStart={bin} serve worker --config {cfg}\nRestart=always\nRestartSec=2\nUMask=0007\nMemoryMax=1G\n{}ReadWritePaths=/run/ambideploy /var/run/docker.sock {base}/worker\n\n[Install]\nWantedBy=multi-user.target\n",
         hardening(base)
     )
 }

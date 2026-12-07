@@ -5,8 +5,9 @@ use ambideploy_core::model::DeploymentStatus;
 use ambideploy_core::routing::{LbPolicy, RouteConfig, RouteSnapshot, UpstreamConfig};
 
 use crate::{
-    AcmeOrder, Application, AuditLog, CertificateRow, Db, DbError, Deployment, DeploymentContainer,
-    DeploymentJob, DeploymentLog, Domain, EnvVarRow, Project, Result, Session, User, new_id, now,
+    AcmeOrder, AppVolume, Application, AuditLog, CertificateRow, Db, DbError, Deployment,
+    DeploymentContainer, DeploymentJob, DeploymentLog, Domain, EnvVarRow, GitCredential, Project,
+    Registry, Result, Session, User, new_id, now,
 };
 
 // ---------------------------------------------------------------- settings
@@ -319,14 +320,58 @@ impl Db {
 pub struct NewApplication {
     pub project_id: String,
     pub name: String,
-    pub image: String,
+    /// `image`, `git`, `dockerfile` or `compose`.
+    pub source_type: String,
+    pub image: Option<String>,
     pub registry_id: Option<String>,
+    pub git_url: Option<String>,
+    pub git_branch: Option<String>,
+    pub git_credential_id: Option<String>,
+    pub build_context: String,
+    pub dockerfile_path: String,
+    pub dockerfile_inline: Option<String>,
+    /// JSON object.
+    pub build_args: String,
+    pub compose_inline: Option<String>,
+    pub compose_file: String,
+    pub compose_service: Option<String>,
+    pub auto_deploy: bool,
     pub internal_port: i64,
     pub replicas: i64,
     pub cpu_limit_millis: Option<i64>,
     pub memory_limit_mb: Option<i64>,
     pub health_check_path: Option<String>,
     pub restart_policy: String,
+}
+
+impl NewApplication {
+    /// An image application with defaults for everything else.
+    pub fn image(project_id: &str, name: &str, image: &str, port: i64) -> Self {
+        Self {
+            project_id: project_id.into(),
+            name: name.into(),
+            source_type: "image".into(),
+            image: Some(image.into()),
+            registry_id: None,
+            git_url: None,
+            git_branch: None,
+            git_credential_id: None,
+            build_context: ".".into(),
+            dockerfile_path: "Dockerfile".into(),
+            dockerfile_inline: None,
+            build_args: "{}".into(),
+            compose_inline: None,
+            compose_file: "compose.yml".into(),
+            compose_service: None,
+            auto_deploy: true,
+            internal_port: port,
+            replicas: 1,
+            cpu_limit_millis: None,
+            memory_limit_mb: None,
+            health_check_path: None,
+            restart_policy: "unless-stopped".into(),
+        }
+    }
 }
 
 impl Db {
@@ -382,12 +427,15 @@ impl Db {
         let t = now();
         sqlx::query(
             "INSERT INTO applications (id, project_id, name, source_type, image, registry_id, internal_port, replicas,
-                cpu_limit_millis, memory_limit_mb, health_check_path, restart_policy, created_at, updated_at)
-             VALUES (?, ?, ?, 'image', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                cpu_limit_millis, memory_limit_mb, health_check_path, restart_policy, created_at, updated_at,
+                git_url, git_branch, git_credential_id, build_context, dockerfile_path, dockerfile_inline, build_args,
+                compose_inline, compose_file, compose_service, auto_deploy)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&a.project_id)
         .bind(&a.name)
+        .bind(&a.source_type)
         .bind(&a.image)
         .bind(&a.registry_id)
         .bind(a.internal_port)
@@ -398,6 +446,17 @@ impl Db {
         .bind(&a.restart_policy)
         .bind(t)
         .bind(t)
+        .bind(&a.git_url)
+        .bind(&a.git_branch)
+        .bind(&a.git_credential_id)
+        .bind(&a.build_context)
+        .bind(&a.dockerfile_path)
+        .bind(&a.dockerfile_inline)
+        .bind(&a.build_args)
+        .bind(&a.compose_inline)
+        .bind(&a.compose_file)
+        .bind(&a.compose_service)
+        .bind(a.auto_deploy)
         .execute(&self.pool)
         .await
         .map_err(|e| DbError::from_write(e, "application"))?;
@@ -407,7 +466,11 @@ impl Db {
     pub async fn update_application(&self, id: &str, a: &NewApplication) -> Result<Application> {
         let n = sqlx::query(
             "UPDATE applications SET image = ?, registry_id = ?, internal_port = ?, replicas = ?, cpu_limit_millis = ?,
-                memory_limit_mb = ?, health_check_path = ?, restart_policy = ?, updated_at = ? WHERE id = ?",
+                memory_limit_mb = ?, health_check_path = ?, restart_policy = ?, updated_at = ?,
+                git_url = ?, git_branch = ?, git_credential_id = ?, build_context = ?, dockerfile_path = ?,
+                dockerfile_inline = ?, build_args = ?, compose_inline = ?, compose_file = ?, compose_service = ?,
+                auto_deploy = ?
+             WHERE id = ?",
         )
         .bind(&a.image)
         .bind(&a.registry_id)
@@ -418,6 +481,17 @@ impl Db {
         .bind(&a.health_check_path)
         .bind(&a.restart_policy)
         .bind(now())
+        .bind(&a.git_url)
+        .bind(&a.git_branch)
+        .bind(&a.git_credential_id)
+        .bind(&a.build_context)
+        .bind(&a.dockerfile_path)
+        .bind(&a.dockerfile_inline)
+        .bind(&a.build_args)
+        .bind(&a.compose_inline)
+        .bind(&a.compose_file)
+        .bind(&a.compose_service)
+        .bind(a.auto_deploy)
         .bind(id)
         .execute(&self.pool)
         .await
@@ -539,12 +613,30 @@ impl Db {
         rollback_of: Option<&str>,
         created_by: Option<&str>,
     ) -> Result<Deployment> {
+        self.enqueue_deployment_at(app_id, image, trigger, rollback_of, created_by, None, None)
+            .await
+    }
+
+    /// Like `enqueue_deployment`, recording the Git ref and commit to build
+    /// (`commit_sha` pins a webhook deployment to the pushed commit).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_deployment_at(
+        &self,
+        app_id: &str,
+        image: &str,
+        trigger: &str,
+        rollback_of: Option<&str>,
+        created_by: Option<&str>,
+        source_ref: Option<&str>,
+        commit_sha: Option<&str>,
+    ) -> Result<Deployment> {
         let mut tx = self.pool.begin().await?;
         let t = now();
         let id = new_id();
         sqlx::query(
-            "INSERT INTO deployments (id, app_id, status, image, trigger, rollback_of, created_by, created_at)
-             VALUES (?, ?, 'QUEUED', ?, ?, ?, ?, ?)",
+            "INSERT INTO deployments (id, app_id, status, image, trigger, rollback_of, created_by, created_at,
+                source_ref, commit_sha)
+             VALUES (?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(app_id)
@@ -553,6 +645,8 @@ impl Db {
         .bind(rollback_of)
         .bind(created_by)
         .bind(t)
+        .bind(source_ref)
+        .bind(commit_sha)
         .execute(&mut *tx)
         .await
         .map_err(|e| DbError::from_write(e, "deployment"))?;
@@ -643,6 +737,28 @@ impl Db {
             return Err(DbError::Conflict("deployment changed concurrently".into()));
         }
         Ok(())
+    }
+
+    pub async fn set_deployment_commit(&self, id: &str, sha: &str) -> Result<()> {
+        sqlx::query("UPDATE deployments SET commit_sha = ? WHERE id = ?")
+            .bind(sha)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Image references of an app's most recent successful deployments
+    /// (newest first): the images kept for rollbacks.
+    pub async fn recent_success_images(&self, app_id: &str, limit: i64) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT COALESCE(image_digest, image) FROM deployments
+             WHERE app_id = ? AND status = 'SUCCESS' ORDER BY created_at DESC, rowid DESC LIMIT ?",
+        )
+        .bind(app_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn set_deployment_digest(&self, id: &str, digest: &str) -> Result<()> {
@@ -1271,6 +1387,194 @@ impl Db {
     }
 }
 
+// ---------------------------------------------------------------- sources
+
+impl Db {
+    /// Store a Git credential; `secret_enc` is encrypted by the caller with
+    /// AAD `git-credential:<id>`, so the id is chosen by the caller too.
+    pub async fn insert_git_credential(
+        &self,
+        id: &str,
+        name: &str,
+        kind: &str,
+        username: &str,
+        secret_enc: &str,
+        known_hosts: &str,
+    ) -> Result<GitCredential> {
+        sqlx::query(
+            "INSERT INTO git_credentials (id, name, kind, username, secret_enc, known_hosts, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(kind)
+        .bind(username)
+        .bind(secret_enc)
+        .bind(known_hosts)
+        .bind(now())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DbError::from_write(e, "git credential"))?;
+        self.get_git_credential(id).await?.ok_or(DbError::NotFound)
+    }
+
+    pub async fn get_git_credential(&self, id: &str) -> Result<Option<GitCredential>> {
+        Ok(sqlx::query_as("SELECT * FROM git_credentials WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn list_git_credentials(&self) -> Result<Vec<GitCredential>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM git_credentials ORDER BY name")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn delete_git_credential(&self, id: &str) -> Result<()> {
+        let n = sqlx::query("DELETE FROM git_credentials WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if n == 0 {
+            Err(DbError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Store registry credentials; the password is encrypted by the caller
+    /// with AAD `registry:<id>`.
+    pub async fn insert_registry(
+        &self,
+        id: &str,
+        name: &str,
+        server: &str,
+        username: &str,
+        password_enc: &str,
+    ) -> Result<Registry> {
+        sqlx::query(
+            "INSERT INTO registries (id, name, server, username, password_enc, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(server)
+        .bind(username)
+        .bind(password_enc)
+        .bind(now())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DbError::from_write(e, "registry"))?;
+        self.get_registry(id).await?.ok_or(DbError::NotFound)
+    }
+
+    pub async fn get_registry(&self, id: &str) -> Result<Option<Registry>> {
+        Ok(sqlx::query_as("SELECT * FROM registries WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    pub async fn list_registries(&self) -> Result<Vec<Registry>> {
+        Ok(sqlx::query_as("SELECT * FROM registries ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn delete_registry(&self, id: &str) -> Result<()> {
+        let n = sqlx::query("DELETE FROM registries WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if n == 0 {
+            Err(DbError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub async fn add_volume(
+        &self,
+        app_id: &str,
+        name: &str,
+        mount_path: &str,
+    ) -> Result<AppVolume> {
+        sqlx::query(
+            "INSERT INTO app_volumes (app_id, name, mount_path, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(app_id)
+        .bind(name)
+        .bind(mount_path)
+        .bind(now())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DbError::from_write(e, "volume"))?;
+        Ok(AppVolume {
+            app_id: app_id.into(),
+            name: name.into(),
+            mount_path: mount_path.into(),
+            created_at: now(),
+        })
+    }
+
+    pub async fn list_volumes(&self, app_id: &str) -> Result<Vec<AppVolume>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM app_volumes WHERE app_id = ? ORDER BY name")
+                .bind(app_id)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn delete_volume(&self, app_id: &str, name: &str) -> Result<()> {
+        let n = sqlx::query("DELETE FROM app_volumes WHERE app_id = ? AND name = ?")
+            .bind(app_id)
+            .bind(name)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if n == 0 {
+            Err(DbError::NotFound)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub async fn set_webhook_secret(&self, app_id: &str, secret_enc: Option<&str>) -> Result<()> {
+        sqlx::query("UPDATE applications SET webhook_secret_enc = ?, updated_at = ? WHERE id = ?")
+            .bind(secret_enc)
+            .bind(now())
+            .bind(app_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Record a webhook delivery. Returns false if it was already seen
+    /// (a replay). Deliveries older than 7 days are forgotten.
+    pub async fn record_webhook_delivery(&self, id: &str, app_id: &str) -> Result<bool> {
+        let t = now();
+        sqlx::query("DELETE FROM webhook_deliveries WHERE received_at < ?")
+            .bind(t - 7 * 86400)
+            .execute(&self.pool)
+            .await?;
+        let n = sqlx::query(
+            "INSERT INTO webhook_deliveries (id, app_id, received_at) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(id)
+        .bind(app_id)
+        .bind(t)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1281,16 +1585,9 @@ mod tests {
         let p = db.create_project("demo", "").await.unwrap();
         let app = db
             .create_application(&NewApplication {
-                project_id: p.id,
-                name: "web".into(),
-                image: "nginx:1.27".into(),
-                registry_id: None,
-                internal_port: 80,
-                replicas: 1,
-                cpu_limit_millis: None,
                 memory_limit_mb: Some(128),
                 health_check_path: Some("/".into()),
-                restart_policy: "unless-stopped".into(),
+                ..NewApplication::image(&p.id, "web", "nginx:1.27", 80)
             })
             .await
             .unwrap();

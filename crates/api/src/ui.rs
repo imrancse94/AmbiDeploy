@@ -477,7 +477,12 @@ async fn apps(
                 .map(|d| d.domain.clone())
                 .collect(),
             project_name: pnames.get(&a.project_id).cloned().unwrap_or_default(),
-            image: a.image.clone().unwrap_or_default(),
+            image: match a.source_type.as_str() {
+                "image" => a.image.clone().unwrap_or_default(),
+                "git" => format!("git: {}", a.git_url.clone().unwrap_or_default()),
+                "compose" => format!("compose: {}", a.compose_service.clone().unwrap_or_default()),
+                _ => "Dockerfile".into(),
+            },
             replicas: a.replicas,
             port: a.internal_port,
             status,
@@ -495,8 +500,16 @@ async fn apps(
             created_at: p.created_at,
         })
         .collect();
+    let (creds, regs) = source_choices(&st).await;
     page(
-        pages::apps(&ctx(&u, "apps", &headers), rows, prow, u.can_write()),
+        pages::apps(
+            &ctx(&u, "apps", &headers),
+            rows,
+            prow,
+            creds,
+            regs,
+            u.can_write(),
+        ),
         &headers,
     )
 }
@@ -507,7 +520,20 @@ struct AppForm {
     csrf: String,
     project_id: Option<String>,
     name: Option<String>,
-    image: String,
+    source_type: Option<String>,
+    image: Option<String>,
+    registry_id: Option<String>,
+    git_url: Option<String>,
+    git_branch: Option<String>,
+    git_credential_id: Option<String>,
+    build_context: Option<String>,
+    dockerfile_path: Option<String>,
+    dockerfile: Option<String>,
+    build_args: Option<String>,
+    compose: Option<String>,
+    compose_file: Option<String>,
+    compose_service: Option<String>,
+    auto_deploy: Option<String>,
     internal_port: i64,
     replicas: Option<i64>,
     cpu_limit_millis: Option<String>,
@@ -528,10 +554,25 @@ fn opt_num(s: &Option<String>) -> Result<Option<i64>, ApiError> {
 
 impl AppForm {
     fn input(&self) -> Result<AppInput, ApiError> {
+        let source_type = self.source_type.clone().unwrap_or_else(|| "image".into());
         Ok(AppInput {
             project_id: self.project_id.clone(),
             name: self.name.clone(),
             image: self.image.clone(),
+            registry_id: self.registry_id.clone(),
+            git_url: self.git_url.clone(),
+            git_branch: self.git_branch.clone(),
+            git_credential_id: self.git_credential_id.clone(),
+            build_context: self.build_context.clone(),
+            dockerfile_path: self.dockerfile_path.clone(),
+            dockerfile: self.dockerfile.clone(),
+            build_args: self.build_args.clone().map(service::BuildArgsInput::Lines),
+            compose: self.compose.clone(),
+            compose_file: self.compose_file.clone(),
+            compose_service: self.compose_service.clone(),
+            // Checkbox: present only when checked. New apps default to on.
+            auto_deploy: self.auto_deploy.is_some() || self.project_id.is_some(),
+            source_type,
             internal_port: self.internal_port,
             replicas: self.replicas.unwrap_or(1),
             cpu_limit_millis: opt_num(&self.cpu_limit_millis)?,
@@ -634,11 +675,58 @@ async fn app_detail(
             deployment_id: k.deployment_id,
         })
         .collect();
+    let (credentials, registries) = source_choices(&st).await;
+    let volumes = st
+        .db
+        .list_volumes(&a.id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|v| (v.name, v.mount_path))
+        .collect();
+    let webhook = if u.can_write() {
+        service::webhook_secret(&st, &a).map(|secret| {
+            let base = service::public_base(&st, &headers);
+            pages::WebhookVm {
+                secret,
+                github_url: format!("{base}/api/v1/webhooks/github/{}", a.id),
+                gitlab_url: format!("{base}/api/v1/webhooks/gitlab/{}", a.id),
+                deploy_url: format!("{base}/api/v1/webhooks/deploy/{}", a.id),
+            }
+        })
+    } else {
+        None
+    };
+    let source = pages::SourceVm {
+        source_type: a.source_type.clone(),
+        git_url: a.git_url.clone().unwrap_or_default(),
+        git_branch: a.git_branch.clone().unwrap_or_default(),
+        git_credential_id: a.git_credential_id.clone().unwrap_or_default(),
+        build_context: a.build_context.clone(),
+        dockerfile_path: a.dockerfile_path.clone(),
+        dockerfile_inline: a.dockerfile_inline.clone().unwrap_or_default(),
+        build_args: a
+            .build_arg_list()
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        compose_inline: a.compose_inline.clone().unwrap_or_default(),
+        compose_file: a.compose_file.clone(),
+        compose_service: a.compose_service.clone().unwrap_or_default(),
+        registry_id: a.registry_id.clone().unwrap_or_default(),
+        auto_deploy: a.auto_deploy,
+    };
     let vm = AppDetailVm {
         id: a.id.clone(),
         name: a.name.clone(),
         project_name,
         image: a.image.clone().unwrap_or_default(),
+        source,
+        credentials,
+        registries,
+        volumes,
+        webhook,
         internal_port: a.internal_port,
         replicas: a.replicas,
         cpu_limit_millis: a.cpu_limit_millis,
@@ -653,6 +741,230 @@ async fn app_detail(
         can_write: u.can_write(),
     };
     page(pages::app_detail(&c, vm), &headers)
+}
+
+async fn source_choices(st: &AppState) -> (Vec<pages::Choice>, Vec<pages::Choice>) {
+    let creds = st
+        .db
+        .list_git_credentials()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.id, c.name))
+        .collect();
+    let regs = st
+        .db
+        .list_registries()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.id, format!("{} ({})", r.name, r.server)))
+        .collect();
+    (creds, regs)
+}
+
+#[derive(Deserialize)]
+struct VolumeForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    name: String,
+    mount_path: String,
+}
+
+async fn volume_add(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    Path(id): Path<String>,
+    Form(f): Form<VolumeForm>,
+) -> Response {
+    let res = async {
+        u.check_csrf(&f.csrf)?;
+        let v = service::add_volume(
+            &st,
+            &u,
+            &id,
+            service::VolumeInput {
+                name: f.name,
+                mount_path: f.mount_path,
+            },
+        )
+        .await?;
+        Ok(format!(
+            "Volume {} will be mounted at {} on the next deployment.",
+            v.name, v.mount_path
+        ))
+    }
+    .await;
+    done(&format!("/apps/{id}"), res)
+}
+
+async fn volume_delete(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    Path((id, name)): Path<(String, String)>,
+    Form(f): Form<CsrfOnly>,
+) -> Response {
+    let res = async {
+        u.check_csrf(&f.csrf)?;
+        service::delete_volume(&st, &u, &id, &name).await?;
+        Ok("Volume detached. Its data is kept in Docker.".to_string())
+    }
+    .await;
+    done(&format!("/apps/{id}"), res)
+}
+
+async fn webhook_rotate(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    Path(id): Path<String>,
+    Form(f): Form<CsrfOnly>,
+) -> Response {
+    let res = async {
+        u.check_csrf(&f.csrf)?;
+        service::rotate_webhook_secret(&st, &u, &id).await?;
+        Ok("New webhook secret generated. Update it in GitHub, GitLab or CI.".to_string())
+    }
+    .await;
+    done(&format!("/apps/{id}"), res)
+}
+
+async fn registries_page(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    headers: HeaderMap,
+) -> Response {
+    let regs = st
+        .db
+        .list_registries()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| pages::RegistryRow {
+            id: r.id,
+            name: r.name,
+            server: r.server,
+            username: r.username,
+        })
+        .collect();
+    let creds = st
+        .db
+        .list_git_credentials()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| pages::GitCredentialRow {
+            id: c.id,
+            name: c.name,
+            kind: c.kind,
+            username: c.username,
+        })
+        .collect();
+    page(
+        pages::registries(&ctx(&u, "registries", &headers), regs, creds, u.is_admin()),
+        &headers,
+    )
+}
+
+#[derive(Deserialize)]
+struct RegistryForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    name: String,
+    server: String,
+    username: String,
+    password: String,
+}
+
+async fn registry_create(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    Form(f): Form<RegistryForm>,
+) -> Response {
+    let res = async {
+        u.check_csrf(&f.csrf)?;
+        let r = service::create_registry(
+            &st,
+            &u,
+            service::RegistryInput {
+                name: f.name,
+                server: f.server,
+                username: f.username,
+                password: f.password,
+            },
+        )
+        .await?;
+        Ok(format!("Registry login {} saved.", r.name))
+    }
+    .await;
+    done("/registries", res)
+}
+
+async fn registry_delete(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    Path(id): Path<String>,
+    Form(f): Form<CsrfOnly>,
+) -> Response {
+    let res = async {
+        u.check_csrf(&f.csrf)?;
+        service::delete_registry(&st, &u, &id).await?;
+        Ok("Registry login removed.".to_string())
+    }
+    .await;
+    done("/registries", res)
+}
+
+#[derive(Deserialize)]
+struct GitCredentialForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    name: String,
+    kind: String,
+    #[serde(default)]
+    username: String,
+    secret: String,
+    #[serde(default)]
+    known_hosts: String,
+}
+
+async fn git_credential_create(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    Form(f): Form<GitCredentialForm>,
+) -> Response {
+    let res = async {
+        u.check_csrf(&f.csrf)?;
+        let c = service::create_git_credential(
+            &st,
+            &u,
+            service::GitCredentialInput {
+                name: f.name,
+                kind: f.kind,
+                username: f.username,
+                secret: f.secret,
+                known_hosts: f.known_hosts,
+            },
+        )
+        .await?;
+        Ok(format!("Git credential {} saved.", c.name))
+    }
+    .await;
+    done("/registries", res)
+}
+
+async fn git_credential_delete(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    Path(id): Path<String>,
+    Form(f): Form<CsrfOnly>,
+) -> Response {
+    let res = async {
+        u.check_csrf(&f.csrf)?;
+        service::delete_git_credential(&st, &u, &id).await?;
+        Ok("Git credential removed.".to_string())
+    }
+    .await;
+    done("/registries", res)
 }
 
 async fn app_settings(
@@ -1305,6 +1617,13 @@ pub fn router() -> Router<AppState> {
         .route("/apps/{id}/env", post(env_set))
         .route("/apps/{id}/env/{key}/delete", post(env_delete))
         .route("/apps/{id}/domains", post(domain_add))
+        .route("/apps/{id}/volumes", post(volume_add))
+        .route("/apps/{id}/volumes/{name}/delete", post(volume_delete))
+        .route("/apps/{id}/webhook/rotate", post(webhook_rotate))
+        .route("/registries", get(registries_page).post(registry_create))
+        .route("/registries/{id}/delete", post(registry_delete))
+        .route("/git-credentials", post(git_credential_create))
+        .route("/git-credentials/{id}/delete", post(git_credential_delete))
         .route("/domains", get(domains))
         .route("/domains/{id}/delete", post(domain_delete))
         .route("/domains/{id}/tls", post(domain_tls))

@@ -46,7 +46,10 @@ impl AppState {
     /// Rebuild the desired route set from SQLite, validate it exactly as the
     /// proxy will, persist a new version if it changed and notify the proxy.
     pub async fn publish_routes(&self) -> ApiResult<u64> {
-        let routes = self.db.desired_routes().await?;
+        let mut routes = self.db.desired_routes().await?;
+        if let Some(r) = self.system_route() {
+            routes.push(r);
+        }
         let snapshot_probe = ambideploy_core::routing::RouteSnapshot {
             version: 0,
             routes: routes.clone(),
@@ -68,6 +71,56 @@ impl AppState {
             }
         });
         Ok(snap.version)
+    }
+
+    /// The control plane's own public route (`core.public_domain`): webhooks
+    /// only, or the whole dashboard when `core.public_dashboard` is set.
+    pub fn system_route(&self) -> Option<ambideploy_core::routing::RouteConfig> {
+        let domain = self.cfg.core.public_domain.as_deref()?;
+        let pattern = ambideploy_core::domain::HostPattern::parse(domain).ok()?;
+        let mut ip = self.cfg.core.listen.ip();
+        if ip.is_unspecified() {
+            ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        }
+        let full = self.cfg.core.public_dashboard;
+        Some(ambideploy_core::routing::RouteConfig {
+            id: "system-control-plane".into(),
+            domain: pattern.as_string(),
+            path_prefix: if full {
+                "/".into()
+            } else {
+                "/api/v1/webhooks".into()
+            },
+            application_id: None,
+            upstreams: vec![ambideploy_core::routing::UpstreamConfig {
+                host: ip.to_string(),
+                port: self.cfg.core.listen.port(),
+                weight: 100,
+            }],
+            lb_policy: Default::default(),
+            ssl_enabled: true,
+            // Webhook senders do not follow redirects.
+            redirect_https: full,
+            websocket_enabled: full,
+            health_check_path: Some("/api/v1/health".into()),
+            priority: 0,
+            enabled: true,
+            maintenance: false,
+            max_body_bytes: Some(5 * 1024 * 1024),
+        })
+    }
+
+    /// Names that need certificates: enabled HTTPS domains plus the
+    /// control plane's public domain.
+    pub async fn tls_names(&self) -> ApiResult<Vec<String>> {
+        let mut names = self.db.tls_names().await?;
+        if let Some(r) = self.system_route()
+            && !names.contains(&r.domain)
+        {
+            names.push(r.domain);
+            names.sort();
+        }
+        Ok(names)
     }
 
     /// Wait until the proxy has fetched at least `version` (or timeout).

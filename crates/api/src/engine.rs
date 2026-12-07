@@ -19,7 +19,10 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 use ambideploy_core::model::DeploymentStatus as S;
-use ambideploy_core::worker_api::{PullRequest, RunRequest};
+use ambideploy_core::worker_api::{
+    BuildEvent, BuildRequest, BuildSource, ComposeRequest, ComposeSource, GitAuth, GitSource,
+    PruneImagesRequest, PullRequest, RegistryAuth, RunRequest, VolumeMount,
+};
 use ambideploy_database::{Application, Deployment, DeploymentContainer, DeploymentJob};
 
 use crate::state::AppState;
@@ -29,7 +32,7 @@ const DEPLOY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_WORKER_RETRIES: i64 = 5;
 
 #[derive(Debug)]
-enum Outcome {
+pub enum Outcome {
     Failed(String),
     Cancelled,
 }
@@ -131,7 +134,11 @@ async fn recover(state: &AppState) -> Result<(), ambideploy_database::DbError> {
                     &format!("{note}; marking failed and removing its containers"),
                 )
                 .await;
-            remove_containers(state, &dep.id).await;
+            if app.as_ref().is_some_and(|a| a.source_type == "compose") {
+                let _ = state.db.set_containers_state(&dep.id, "removed").await;
+            } else {
+                remove_containers(state, &dep.id).await;
+            }
             let _ = state
                 .db
                 .transition_deployment(&dep.id, S::Failed, Some(note))
@@ -278,8 +285,13 @@ async fn execute(state: &AppState, job: DeploymentJob) {
                     ctx.log(format!("failed to restore routes: {e}")).await;
                 }
             }
-            ctx.log("removing containers of this deployment").await;
-            remove_containers(state, &dep.id).await;
+            if app.source_type == "compose" {
+                // Compose replaces containers in place: nothing to restore.
+                let _ = state.db.set_containers_state(&dep.id, "removed").await;
+            } else {
+                ctx.log("removing containers of this deployment").await;
+                remove_containers(state, &dep.id).await;
+            }
             let _ = state
                 .db
                 .transition_deployment(&dep.id, status, Some(&msg))
@@ -321,33 +333,59 @@ async fn pipeline(ctx: &mut Ctx<'_>, app: &Application) -> Result<(), Outcome> {
         }
         env.push((row.key, v));
     }
-    ctx.log(format!(
-        "application {} · image {} · {} replica(s)",
-        app.name, ctx.dep.image, app.replicas
-    ))
-    .await;
-
-    ctx.stage(S::Pulling).await?;
-    let pulled = state
-        .worker
-        .pull(&PullRequest {
-            image: ctx.dep.image.clone(),
-            auth: None,
-        })
-        .await?;
-    for l in &pulled.log {
-        ctx.log(l).await;
+    if app.source_type == "compose" {
+        return compose_pipeline(ctx, app, env).await;
     }
-    let immutable = pulled
-        .repo_digest
-        .clone()
-        .unwrap_or_else(|| pulled.image_id.clone());
-    state
+    let volumes: Vec<VolumeMount> = state
         .db
-        .set_deployment_digest(&ctx.dep.id, &immutable)
-        .await?;
-    ctx.log(format!("image id {} ({})", pulled.image_id, immutable))
+        .list_volumes(&app.id)
+        .await?
+        .into_iter()
+        .map(|v| VolumeMount {
+            volume: ambideploy_core::source::app_volume_name(&app.id, &v.name),
+            mount_path: v.mount_path,
+        })
+        .collect();
+
+    // Rollbacks and redeploys of a recorded image never rebuild.
+    let prebuilt = ctx.dep.rollback_of.is_some() || ctx.dep.image.starts_with("sha256:");
+    let image_id = if matches!(app.source_type.as_str(), "git" | "dockerfile") && !prebuilt {
+        build_image(ctx, app).await?
+    } else {
+        ctx.log(format!(
+            "application {} · image {} · {} replica(s)",
+            app.name, ctx.dep.image, app.replicas
+        ))
         .await;
+        ctx.stage(S::Pulling).await?;
+        let auth = registry_auth(state, app.registry_id.as_deref()).await?;
+        if let Some(a) = &auth {
+            ctx.secrets.push(a.password.clone());
+            ctx.log(format!("using registry credentials for {}", a.server))
+                .await;
+        }
+        let pulled = state
+            .worker
+            .pull(&PullRequest {
+                image: ctx.dep.image.clone(),
+                auth,
+            })
+            .await?;
+        for l in &pulled.log {
+            ctx.log(l).await;
+        }
+        let immutable = pulled
+            .repo_digest
+            .clone()
+            .unwrap_or_else(|| pulled.image_id.clone());
+        state
+            .db
+            .set_deployment_digest(&ctx.dep.id, &immutable)
+            .await?;
+        ctx.log(format!("image id {} ({})", pulled.image_id, immutable))
+            .await;
+        pulled.image_id
+    };
 
     ctx.stage(S::Starting).await?;
     let project = state
@@ -363,12 +401,13 @@ async fn pipeline(ctx: &mut Ctx<'_>, app: &Application) -> Result<(), Outcome> {
             app_name: app.name.clone(),
             deployment_id: ctx.dep.id.clone(),
             replica,
-            image: pulled.image_id.clone(),
+            image: image_id.clone(),
             env: env.clone(),
             internal_port: app.internal_port as u16,
             cpu_millis: app.cpu_limit_millis.map(|v| v as u32),
             memory_mb: app.memory_limit_mb.map(|v| v as u32),
             restart_policy: app.restart_policy.clone(),
+            volumes: volumes.clone(),
         };
         let r = state.worker.run(&req).await?;
         ctx.log(format!(
@@ -438,7 +477,357 @@ async fn pipeline(ctx: &mut Ctx<'_>, app: &Application) -> Result<(), Outcome> {
     }
     cleanup_stale(state, app, &ctx.dep.id).await;
     ctx.log("previous containers stopped and removed").await;
+    prune_built_images(state, app, &image_id).await;
     Ok(())
+}
+
+/// Number of earlier successful builds kept for rollbacks.
+const KEEP_BUILDS: i64 = 5;
+
+async fn prune_built_images(state: &AppState, app: &Application, current: &str) {
+    if !matches!(app.source_type.as_str(), "git" | "dockerfile") {
+        return;
+    }
+    let mut keep = state
+        .db
+        .recent_success_images(&app.id, KEEP_BUILDS)
+        .await
+        .unwrap_or_default();
+    keep.push(current.to_string());
+    if let Err(e) = state
+        .worker
+        .prune_images(&PruneImagesRequest {
+            app_id: app.id.clone(),
+            keep,
+        })
+        .await
+    {
+        tracing::warn!(app = %app.name, error = %e, "image pruning failed");
+    }
+}
+
+/// Decrypt the registry credentials an application pulls with.
+pub async fn registry_auth(
+    state: &AppState,
+    registry_id: Option<&str>,
+) -> Result<Option<RegistryAuth>, Outcome> {
+    let Some(id) = registry_id else {
+        return Ok(None);
+    };
+    let Some(r) = state.db.get_registry(id).await? else {
+        return Ok(None);
+    };
+    let password = state
+        .secrets
+        .decrypt_string(&r.password_enc, &format!("registry:{}", r.id))
+        .map_err(|_| {
+            Outcome::Failed(format!("cannot decrypt credentials of registry {}", r.name))
+        })?;
+    Ok(Some(RegistryAuth {
+        server: r.server,
+        username: r.username,
+        password,
+    }))
+}
+
+async fn all_registry_auths(state: &AppState) -> Result<Vec<RegistryAuth>, Outcome> {
+    let mut out = Vec::new();
+    for r in state.db.list_registries().await? {
+        if let Some(a) = registry_auth(state, Some(&r.id)).await? {
+            out.push(a);
+        }
+    }
+    Ok(out)
+}
+
+/// The application's repository with decrypted credentials. Logs the
+/// source and enters CLONING.
+async fn git_source(ctx: &mut Ctx<'_>, app: &Application) -> Result<GitSource, Outcome> {
+    let state = ctx.state;
+    let url = app
+        .git_url
+        .clone()
+        .ok_or(Outcome::Failed("application has no repository URL".into()))?;
+    let auth = match &app.git_credential_id {
+        None => None,
+        Some(id) => {
+            let c = state
+                .db
+                .get_git_credential(id)
+                .await?
+                .ok_or(Outcome::Failed(
+                    "the application's Git credential was deleted".into(),
+                ))?;
+            let secret = state
+                .secrets
+                .decrypt_string(&c.secret_enc, &format!("git-credential:{}", c.id))
+                .map_err(|_| {
+                    Outcome::Failed(format!("cannot decrypt Git credential {}", c.name))
+                })?;
+            ctx.secrets.push(secret.clone());
+            Some(if c.kind == "ssh" {
+                GitAuth::Ssh {
+                    private_key: secret,
+                    known_hosts: c.known_hosts,
+                }
+            } else {
+                GitAuth::Token {
+                    username: c.username,
+                    token: secret,
+                }
+            })
+        }
+    };
+    let branch = ctx.dep.source_ref.clone().or(app.git_branch.clone());
+    ctx.log(format!(
+        "application {} · {}{}{}",
+        app.name,
+        url,
+        branch
+            .as_ref()
+            .map(|b| format!(" ({b})"))
+            .unwrap_or_default(),
+        ctx.dep
+            .commit_sha
+            .as_ref()
+            .map(|c| format!(" at {c}"))
+            .unwrap_or_default(),
+    ))
+    .await;
+    ctx.stage(S::Cloning).await?;
+    Ok(GitSource {
+        url,
+        branch,
+        commit: ctx.dep.commit_sha.clone(),
+        auth,
+    })
+}
+
+/// Compose applications: `docker compose up` in the worker, then health
+/// check the routed service and switch traffic to it. Compose recreates
+/// changed services in place, so there is no side-by-side start and no
+/// zero-downtime guarantee.
+async fn compose_pipeline(
+    ctx: &mut Ctx<'_>,
+    app: &Application,
+    env: Vec<(String, String)>,
+) -> Result<(), Outcome> {
+    let state = ctx.state;
+    let service = app.compose_service.clone().ok_or(Outcome::Failed(
+        "application has no routed Compose service".into(),
+    ))?;
+    let source = match &app.compose_inline {
+        Some(content) => {
+            ctx.log(format!(
+                "application {} · inline Compose file · service {service}",
+                app.name
+            ))
+            .await;
+            ComposeSource::Inline {
+                content: content.clone(),
+            }
+        }
+        None => ComposeSource::Git {
+            git: git_source(ctx, app).await?,
+            path: app.compose_file.clone(),
+        },
+    };
+    let registries = all_registry_auths(state).await?;
+    for r in &registries {
+        ctx.secrets.push(r.password.clone());
+    }
+    let req = ComposeRequest {
+        project_id: app.project_id.clone(),
+        app_id: app.id.clone(),
+        app_name: app.name.clone(),
+        deployment_id: ctx.dep.id.clone(),
+        source,
+        service,
+        internal_port: app.internal_port as u16,
+        env,
+        registries,
+    };
+    req.validate().map_err(|e| Outcome::Failed(e.to_string()))?;
+    let inline = app.compose_inline.is_some();
+    if inline {
+        ctx.stage(S::Starting).await?;
+    }
+    let r = match stream_op(ctx, "/v1/compose", &req, !inline).await? {
+        BuildEvent::Started { upstream, commit } => {
+            if let Some(c) = &commit {
+                state.db.set_deployment_commit(&ctx.dep.id, c).await?;
+            }
+            upstream
+        }
+        BuildEvent::Error(e) => return Err(Outcome::Failed(e)),
+        _ => return Err(Outcome::Failed("unexpected compose result".into())),
+    };
+    state
+        .db
+        .upsert_container(&DeploymentContainer {
+            deployment_id: ctx.dep.id.clone(),
+            container_id: r.container_id.clone(),
+            container_name: r.container_name.clone(),
+            replica: 0,
+            upstream_host: Some(r.upstream_host.clone()),
+            upstream_port: Some(i64::from(r.upstream_port)),
+            state: "starting".into(),
+        })
+        .await?;
+
+    ctx.stage(S::HealthCheck).await?;
+    let addr: SocketAddr = format!("{}:{}", r.upstream_host, r.upstream_port)
+        .parse()
+        .map_err(|_| Outcome::Failed("invalid upstream address from worker".into()))?;
+    let path = app
+        .health_check_path
+        .clone()
+        .filter(|p| !p.trim().is_empty());
+    wait_healthy(ctx, &r.container_id, addr, path.as_deref()).await?;
+    ctx.log(format!("{} is healthy", r.container_name)).await;
+
+    ctx.stage(S::RegisteringUpstream).await?;
+    state
+        .db
+        .set_containers_state(&ctx.dep.id, "running")
+        .await?;
+    ctx.stage(S::SwitchingTraffic).await?;
+    let previous = state
+        .db
+        .get_application(&app.id)
+        .await?
+        .and_then(|a| a.current_deployment_id);
+    state
+        .db
+        .set_current_deployment(&app.id, Some(&ctx.dep.id))
+        .await?;
+    let version = state.publish_routes().await?;
+    if state.wait_proxy_ack(version, Duration::from_secs(15)).await {
+        ctx.log(format!("proxy switched to routing table v{version}"))
+            .await;
+    }
+    // Compose already replaced the old containers; only the records change.
+    if let Some(p) = previous
+        && p != ctx.dep.id
+    {
+        state.db.set_containers_state(&p, "removed").await?;
+    }
+    Ok(())
+}
+
+/// Run a streamed worker operation, copying its log into the deployment
+/// log and moving to BUILDING when the build starts. Cancellation drops the
+/// stream, which makes the worker kill git and docker.
+async fn stream_op(
+    ctx: &mut Ctx<'_>,
+    path: &str,
+    req: &(impl serde::Serialize + Sync),
+    cloning: bool,
+) -> Result<BuildEvent, Outcome> {
+    let state = ctx.state;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BuildEvent>();
+    let worker = state.worker.clone();
+    let call = worker.stream(path, req, tx);
+    tokio::pin!(call);
+    let mut building = !cloning;
+    let mut cancel_check = tokio::time::interval(Duration::from_secs(2));
+    let result = loop {
+        tokio::select! {
+            r = &mut call => {
+                while let Ok(BuildEvent::Log(l)) = rx.try_recv() {
+                    ctx.log(l).await;
+                }
+                break r;
+            }
+            Some(ev) = rx.recv() => {
+                if let BuildEvent::Log(l) = ev {
+                    if !building && (l.starts_with("$ docker build") || l.starts_with("$ docker compose")) {
+                        building = true;
+                        ctx.stage(S::Building).await?;
+                    }
+                    ctx.log(l).await;
+                }
+            }
+            _ = cancel_check.tick() => {
+                if state.db.cancel_requested(&ctx.dep.id).await? {
+                    return Err(Outcome::Cancelled);
+                }
+            }
+        }
+    };
+    Ok(result?)
+}
+
+/// Clone and build the application's image in the worker, streaming the
+/// build log into the deployment log. Returns the local image id.
+async fn build_image(ctx: &mut Ctx<'_>, app: &Application) -> Result<String, Outcome> {
+    let state = ctx.state;
+    let source = if app.source_type == "git" {
+        BuildSource::Git(git_source(ctx, app).await?)
+    } else {
+        let dockerfile = app
+            .dockerfile_inline
+            .clone()
+            .ok_or(Outcome::Failed("application has no Dockerfile".into()))?;
+        ctx.log(format!(
+            "application {} · inline Dockerfile · {} replica(s)",
+            app.name, app.replicas
+        ))
+        .await;
+        BuildSource::Inline { dockerfile }
+    };
+    let build_args = app.build_arg_list();
+    for (_, v) in &build_args {
+        if v.len() >= 6 {
+            ctx.secrets.push(v.clone());
+        }
+    }
+    let registries = all_registry_auths(state).await?;
+    for r in &registries {
+        ctx.secrets.push(r.password.clone());
+    }
+    let req = BuildRequest {
+        project_id: app.project_id.clone(),
+        app_id: app.id.clone(),
+        app_name: app.name.clone(),
+        deployment_id: ctx.dep.id.clone(),
+        source,
+        context: if app.source_type == "git" {
+            app.build_context.clone()
+        } else {
+            ".".into()
+        },
+        dockerfile: if app.source_type == "git" {
+            app.dockerfile_path.clone()
+        } else {
+            "Dockerfile".into()
+        },
+        build_args,
+        registries,
+    };
+    req.validate().map_err(|e| Outcome::Failed(e.to_string()))?;
+    if app.source_type != "git" {
+        ctx.stage(S::Building).await?;
+    }
+
+    let result = stream_op(ctx, "/v1/builds", &req, app.source_type == "git").await;
+    match result? {
+        BuildEvent::Started { .. } => Err(Outcome::Failed("unexpected build result".into())),
+        BuildEvent::Built {
+            image_id, commit, ..
+        } => {
+            if let Some(c) = &commit {
+                state.db.set_deployment_commit(&ctx.dep.id, c).await?;
+            }
+            state
+                .db
+                .set_deployment_digest(&ctx.dep.id, &image_id)
+                .await?;
+            Ok(image_id)
+        }
+        BuildEvent::Error(e) => Err(Outcome::Failed(e)),
+        BuildEvent::Log(_) => Err(Outcome::Failed("unexpected build result".into())),
+    }
 }
 
 async fn wait_healthy(
@@ -497,6 +886,17 @@ pub async fn cleanup_stale(state: &AppState, app: &Application, keep: &str) {
     let Ok(stale) = state.db.stale_containers(&app.id, keep).await else {
         return;
     };
+    if app.source_type == "compose" {
+        // Compose manages its own containers; a service container can be
+        // shared by several deployments, so never remove it from here.
+        for c in stale {
+            let _ = state
+                .db
+                .set_containers_state(&c.deployment_id, "removed")
+                .await;
+        }
+        return;
+    }
     let mut deployments: Vec<String> = Vec::new();
     for c in stale {
         if let Err(e) = state.worker.stop(&c.container_id, 10).await {

@@ -10,11 +10,17 @@ Rust, with its own reverse proxy built on [Cloudflare Pingora](https://github.co
 - Small footprint: about 32 MB RSS for all three services when idle (measured; see
   [PROGRESS.md](PROGRESS.md#benchmarks)).
 
-> **Status: early (v0.1.0).** The deployment path for Docker images, HTTP
-> routing, authentication and the dashboard work and are tested. HTTPS / ACME,
-> Git builds, Compose apps, database provisioning, backups and multi-server
-> support are **not implemented yet**. [PROGRESS.md](PROGRESS.md) lists exactly
-> what is done and what is pending.
+> **Status: early (v0.1.0).** These work and are tested:
+>
+> - deployments from Docker images, Git repositories (Dockerfile builds),
+>   pasted Dockerfiles and Docker Compose
+> - GitHub and GitLab push webhooks, and signed deploy hooks for CI
+> - HTTP and HTTPS routing, authentication and the dashboard
+>
+> Automatic certificate issuance has not yet been run against a real CA.
+> Database provisioning, backups and multi-server support are **not
+> implemented yet**. [PROGRESS.md](PROGRESS.md) lists exactly what is done
+> and what is pending.
 
 ## Install on a VPS (one command)
 
@@ -38,9 +44,20 @@ ssh -L 8000:127.0.0.1:8000 you@your-server
 
 ## Deploy an application
 
-In the dashboard: **Projects → New project**, then **Applications → New
-application** (image, internal port, replicas, limits), add a domain and press
-**Deploy**. Point the domain's DNS `A`/`AAAA` record at the server.
+In the dashboard:
+
+1. **Projects → New project**.
+2. **Applications → New application**. The source can be a Docker image, a
+   Git repository with a Dockerfile, a pasted Dockerfile, or a Docker
+   Compose file.
+3. Add a domain and press **Deploy**.
+4. Point the domain's DNS `A`/`AAAA` record at the server.
+
+Git applications can deploy on every push through a GitHub or GitLab
+webhook. CI pipelines can build images themselves and call a signed deploy
+hook, so the server never builds. See
+[docs/deploying.md](docs/deploying.md), which also covers private
+repositories, registry logins, volumes and a GitHub Actions example.
 
 HTTPS is on by default for new domains. AmbiDeploy requests a Let's Encrypt
 certificate (HTTP-01 on port 80) and renews it automatically. You can also
@@ -94,6 +111,7 @@ cargo deny check
 ## Documentation
 
 - [INSTALL.md](INSTALL.md): native and Docker Compose installation, upgrading, removal
+- [docs/deploying.md](docs/deploying.md): images, Git, Compose, webhooks, private registries, GitHub Actions
 - [ARCHITECTURE.md](ARCHITECTURE.md): components, security boundaries, routing and deployment design
 - [SECURITY.md](SECURITY.md): threat model, hardening and how to report vulnerabilities
 - [PROGRESS.md](PROGRESS.md): implemented features, pending work and measured benchmarks

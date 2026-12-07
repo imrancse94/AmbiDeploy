@@ -152,6 +152,78 @@ same time:
 - WebSocket connections to old containers are closed when those containers stop
   after the drain timeout.
 
+## Deployment sources
+
+| Source | Where it is built | Stages | Zero-downtime switch |
+|---|---|---|---|
+| `image` (Docker Hub, GHCR, any registry) | not built; pulled by the worker | PULLING | yes |
+| `git` (repository + Dockerfile) | worker: `git clone`, then `docker build` (BuildKit) | CLONING, BUILDING | yes |
+| `dockerfile` (pasted) | worker: `docker build` with an empty context | BUILDING | yes |
+| `compose` (repository or pasted) | worker: `docker compose up --build --wait` | CLONING, BUILDING | no: Compose recreates changed services in place |
+
+- **Builds run in the worker**, the only process with Docker access. `git`
+  and `docker` are subprocesses started with argument arrays (no shell), a
+  cleared environment, a private `HOME` and `DOCKER_CONFIG` per build in
+  `<base>/worker/`, and `kill_on_drop`. Core streams the build log over the
+  worker socket (newline-delimited JSON). Cancelling or timing out the
+  deployment closes the stream, and the worker kills git and docker.
+- **Git hardening.** URLs must be `https://`, `ssh://` or `git@host:path`.
+  Loopback, link-local and `file://` sources are refused. Only the https and
+  ssh transports are allowed, also for redirects and submodules. Hooks and
+  credential helpers are off. Tokens go in an `http.extraHeader` passed
+  through `GIT_CONFIG_*` variables, never on the command line. SSH uses
+  `StrictHostKeyChecking=yes` with GitHub's and GitLab's published host keys
+  built in. Other hosts need their keys added to the credential.
+- **Paths.** Build context, Dockerfile, Compose file, Compose build contexts
+  and `env_file`s are resolved after symlinks and must stay inside the
+  checkout.
+- **Images.** Built images are tagged `ambideploy/<app>:<deployment>` and
+  labelled with the app. After each success the worker removes the app's
+  older builds, keeping the images of the last five successful deployments
+  for rollbacks. A rollback redeploys the recorded image id and never
+  rebuilds.
+- **Webhook deployments** pin the commit that was pushed. The build checks
+  out exactly that commit.
+- **Compose files are untrusted input.** Core validates them and the worker
+  validates them again. Only a known subset of keys is accepted.
+  - Refused: `privileged`, `cap_add`, `devices`, host namespaces, `ports`
+    (publishing on the host), bind mounts, `volumes_from`, fixed
+    `container_name`, custom `networks`, external or named volumes, and
+    file-based `secrets` and `configs`.
+  - The rewrite puts every service on the project's private network, adds
+    ownership labels (a file cannot set `io.ambideploy.*` labels itself),
+    `no-new-privileges`, bounded logs and a PID limit, and merges the
+    application's environment variables into every service.
+  - The rewrite does not add a deployment label, so Compose recreates only
+    the services whose configuration changed.
+- **Volumes.** Application volumes are named Docker volumes
+  (`ambi-v-<app>-<name>`), created with the owner label. The worker only
+  mounts volumes with that prefix. Deleting an application keeps its
+  volumes.
+- **Registry credentials and Git credentials** are encrypted in SQLite (AAD
+  `registry:<id>`, `git-credential:<id>`). Core decrypts them only to hand
+  them to the worker for one pull or build. Every secret is redacted from
+  deployment logs.
+
+## Webhooks
+
+| Endpoint | Verification | Replay protection |
+|---|---|---|
+| `POST /api/v1/webhooks/github/{app}` | `X-Hub-Signature-256` HMAC-SHA256 of the body | `X-GitHub-Delivery` accepted once |
+| `POST /api/v1/webhooks/gitlab/{app}` | `X-Gitlab-Token` (constant-time compare) | `X-Gitlab-Event-UUID` accepted once |
+| `POST /api/v1/webhooks/deploy/{app}` | `X-AmbiDeploy-Signature: sha256=HMAC(secret, "<ts>.<body>")` | timestamp within 5 minutes, and each signature accepted once |
+
+- Each application has its own secret, encrypted with AAD `webhook:<app>`.
+- Unknown applications and bad signatures get the same 401.
+- A push deploys only the configured branch (or the default branch) and only
+  when automatic deployment is on.
+- The deploy hook is for CI pipelines that build images themselves (for
+  example GitHub Actions pushing to GHCR). It may change an image
+  application's tag or digest, but never its repository.
+- Delivery ids are kept for 7 days.
+- GitHub and GitLab must be able to reach the dashboard's public URL for
+  webhooks to work.
+
 ## HTTPS and certificates
 
 ```text
