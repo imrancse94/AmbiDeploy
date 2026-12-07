@@ -372,6 +372,18 @@ pub async fn create_app(state: &AppState, u: &AuthUser, input: AppInput) -> ApiR
         .get_project(&project_id)
         .await?
         .ok_or(ApiError::NotFound)?;
+    // Applications and databases share the project network's host names.
+    if state
+        .db
+        .list_databases(Some(&project_id))
+        .await?
+        .iter()
+        .any(|d| d.name.eq_ignore_ascii_case(&name))
+    {
+        return Err(ApiError::Conflict(format!(
+            "a database in this project is already named '{name}'"
+        )));
+    }
     let row = app_row(state, &input, project_id, name).await?;
     let app = state.db.create_application(&row).await?;
     if app.source_type != "image" {

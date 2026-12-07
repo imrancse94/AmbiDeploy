@@ -58,7 +58,7 @@ fn take_flash(headers: &HeaderMap) -> Option<Flash> {
 }
 
 /// Render a page and clear any consumed flash cookie.
-fn page(html: String, headers: &HeaderMap) -> Response {
+pub(crate) fn page(html: String, headers: &HeaderMap) -> Response {
     let mut resp = Html(html).into_response();
     let h = resp.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -71,7 +71,7 @@ fn page(html: String, headers: &HeaderMap) -> Response {
     resp
 }
 
-fn redirect_with(to: &str, ok: bool, msg: &str) -> Response {
+pub(crate) fn redirect_with(to: &str, ok: bool, msg: &str) -> Response {
     let mut r = Redirect::to(to).into_response();
     r.headers_mut()
         .insert(header::SET_COOKIE, flash_cookie(ok, msg));
@@ -79,14 +79,14 @@ fn redirect_with(to: &str, ok: bool, msg: &str) -> Response {
 }
 
 /// Result of a form action: redirect back with a flash message.
-fn done(to: &str, res: Result<String, ApiError>) -> Response {
+pub(crate) fn done(to: &str, res: Result<String, ApiError>) -> Response {
     match res {
         Ok(msg) => redirect_with(to, true, &msg),
         Err(e) => redirect_with(to, false, &e.to_string()),
     }
 }
 
-fn ctx(u: &AuthUser, nav: &'static str, headers: &HeaderMap) -> PageCtx {
+pub(crate) fn ctx(u: &AuthUser, nav: &'static str, headers: &HeaderMap) -> PageCtx {
     PageCtx {
         username: u.user.username.clone(),
         role: u.user.role.clone(),
@@ -122,9 +122,9 @@ async fn app_names(st: &AppState) -> HashMap<String, String> {
 }
 
 #[derive(Deserialize)]
-struct CsrfOnly {
+pub(crate) struct CsrfOnly {
     #[serde(rename = "_csrf")]
-    csrf: String,
+    pub(crate) csrf: String,
 }
 
 // ----------------------------------------------------------------- auth
@@ -542,7 +542,7 @@ struct AppForm {
     restart_policy: Option<String>,
 }
 
-fn opt_num(s: &Option<String>) -> Result<Option<i64>, ApiError> {
+pub(crate) fn opt_num(s: &Option<String>) -> Result<Option<i64>, ApiError> {
     match s.as_deref().map(str::trim) {
         None | Some("") => Ok(None),
         Some(v) => v

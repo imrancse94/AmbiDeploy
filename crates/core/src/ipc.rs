@@ -169,6 +169,53 @@ pub async fn request_lines(
         .map_err(|_| IpcError::Timeout)?
 }
 
+/// Send a request with a streaming body and return the response with its
+/// body unread, for binary streams (database dumps and restores). The
+/// caller bounds the time; dropping the response closes the connection.
+pub async fn request_stream<B>(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    token: &str,
+    content_type: &str,
+    body: B,
+) -> Result<hyper::Response<hyper::body::Incoming>, IpcError>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let stream = UnixStream::connect(socket)
+        .await
+        .map_err(|e| IpcError::Connect(socket.display().to_string(), e))?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| IpcError::Http(e.to_string()))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "ambideploy.internal")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", content_type)
+        .body(body)
+        .map_err(|e| IpcError::Http(e.to_string()))?;
+    sender
+        .send_request(req)
+        .await
+        .map_err(|e| IpcError::Http(e.to_string()))
+}
+
+/// Read a bounded error body from a streamed response.
+pub async fn read_bounded(body: hyper::body::Incoming) -> Bytes {
+    Limited::new(body, 64 * 1024)
+        .collect()
+        .await
+        .map(|c| c.to_bytes())
+        .unwrap_or_default()
+}
+
 /// Read a token file, trimming whitespace.
 pub fn read_token(path: &Path) -> std::io::Result<String> {
     Ok(std::fs::read_to_string(path)?.trim().to_string())

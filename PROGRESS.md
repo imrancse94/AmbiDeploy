@@ -4,7 +4,7 @@ Status of AmbiDeploy against the phases in [CLAUDE.md](CLAUDE.md). This file
 is updated at every checkpoint. **Nothing is listed as done unless it is
 implemented and was exercised by tests or by a recorded manual run.**
 
-Last updated: 2026-12-07 (Phase 7: deployment sources), version 0.1.0 (unreleased).
+Last updated: 2026-12-07 (Phase 8: databases and backups), version 0.1.0 (unreleased).
 
 ## Phase status
 
@@ -17,9 +17,9 @@ Last updated: 2026-12-07 (Phase 7: deployment sources), version 0.1.0 (unrelease
 | 5. Control plane | **Done for the vertical slice.** Not done: 2FA, project-level permissions, teams UI, OpenAPI |
 | 6. Dashboard | **Partial.** SSR pages work with real data. Not done: WASM hydration, live WebSocket logs, terminal, monitoring charts |
 | 7. Deployment engine | **Done.** Image, Git (Dockerfile), pasted Dockerfile and Compose sources; registry and Git credentials; volumes; GitHub, GitLab and CI deploy webhooks; zero-downtime switching and rollback. Not done: GitHub App integration, branch and commit browsing in the UI, buildpacks (no Dockerfile) |
-| 8. Databases and backup | **Not started** |
+| 8. Databases and backup | **Done.** PostgreSQL, MySQL, MariaDB, Redis, Valkey, MongoDB; encrypted dumps, schedules, retention, S3-compatible offsite copies, verify, restore with safety backup; control-plane backup and `ambideploy backup`/`restore`. Not done: application volume backups |
 | 9. Multi-server | **Not started** |
-| 10. Installation and distribution | **Mostly done.** Native installer, Compose install, CI and release workflows. Not done: `update`, `rollback`, `backup`, `restore`, `uninstall` commands |
+| 10. Installation and distribution | **Mostly done.** Native installer, Compose install, CI and release workflows. Not done: `update`, `rollback`, `uninstall` commands |
 | 11. Security and optimization | **Ongoing.** Benchmarks below |
 
 ## Implemented and verified
@@ -144,6 +144,60 @@ Last updated: 2026-12-07 (Phase 7: deployment sources), version 0.1.0 (unrelease
   policy. The clone and build halves are covered separately by the tests
   above.
 
+**Databases and backups (Phase 8)**
+- Managed databases:
+  - PostgreSQL, MySQL, MariaDB, Redis, Valkey and MongoDB from fixed
+    per-engine specifications
+  - generated, encrypted credentials; health checks
+  - private project network; external port only by an administrator
+  - limits, version changes (container re-created, volume kept)
+  - start, stop, delete with optional purge
+  - re-creation of missing containers at startup
+- Backups:
+  - each engine's own dump tool, streamed from the worker in framed form
+  - gzip for SQL dumps, encrypted with AES-256-GCM STREAM (per-file key
+    from the master key)
+  - written atomically, SHA-256 recorded
+  - manual and scheduled; retention per database
+- Offsite copies to S3-compatible storage:
+  - presigned SigV4, single PUT or multipart
+  - credentials checked with a probe object
+  - missing local files fetched back for verify and restore
+- Verify decrypts the whole file. Restore (administrators) verifies first
+  and takes a `pre_restore` safety backup. Download of the encrypted file.
+- Control-plane backups:
+  - `VACUUM INTO` snapshot plus configuration
+  - from the dashboard, on a schedule, or with `ambideploy backup`
+  - portable passphrase backups (Argon2id) that include the master key
+  - `ambideploy restore` with `--dry-run`, refused while core runs; keeps
+    the replaced database and key
+- Dashboard: Databases (list, create, detail with connection details,
+  settings, backups, danger zone) and Backups (control plane, all database
+  backups, offsite storage, schedule).
+- Worker Docker test, for every engine (`AMBIDEPLOY_DB_TEST_ENGINES=all`):
+  - create and wait healthy
+  - write, dump, change, restore, check
+  - re-create with the volume kept
+  - truncated dumps refused (PostgreSQL, MongoDB)
+  - stopped databases cannot be dumped
+  - purge
+- API Docker test (PostgreSQL), through the REST API:
+  - connection details and RBAC
+  - backup with an offsite copy
+  - encrypted at rest
+  - verify, restore with a safety backup
+  - retention locally and offsite
+  - tamper detection
+  - recovery from the offsite copy
+  - control-plane archive
+  - purge
+- CLI test: backup and restore with the master key and with a passphrase
+  onto a "new server" (different master key); refused while core listens.
+- Not run here:
+  - against real S3 providers (AWS, R2, B2, MinIO): an in-process
+    S3-compatible server is used instead
+  - the Docker Compose variant of `ambideploy restore`
+
 **Control plane**
 - REST API under `/api/v1`:
   - auth: login, logout, me, tokens
@@ -169,9 +223,12 @@ Last updated: 2026-12-07 (Phase 7: deployment sources), version 0.1.0 (unrelease
 **Dashboard (Leptos SSR)**
 - Pages: login, setup, overview (live system metrics), projects, applications
   (with env, domains and deployments), deployment detail with auto-refreshing
-  logs, containers, proxy (routes and upstream health), domains, audit.
+  logs, containers, proxy (routes and upstream health), domains, databases,
+  backups, registries, audit.
 
 **CLI commands**
+- Backups: `backup` (`--passphrase-file` for portable backups), `restore`
+  (`--dry-run`).
 - Certificates: `ssl list`, `ssl status`, `ssl renew`, `ssl inspect`.
 - Services: `install`, `serve`, `dev`, `setup-token`, `status`, `start`,
   `stop`, `restart`, `logs`, `doctor`, `version`.
@@ -203,10 +260,14 @@ Last updated: 2026-12-07 (Phase 7: deployment sources), version 0.1.0 (unrelease
 - Rate limiting, connection limits, custom error pages, IP allow and deny
   lists.
 
+**Backups**
+- Application volume backups (only managed databases and the control plane
+  are backed up).
+- Automated major-version upgrades of databases.
+
 **Other features**
-- Database provisioning, backup and restore (S3), scheduled backups.
 - Multi-server agent: mTLS, enrollment, remote Docker.
-- Commands: `update`, `rollback`, `backup`, `restore` and `uninstall`.
+- Commands: `update`, `rollback` and `uninstall`.
   Manual steps are in [INSTALL.md](INSTALL.md).
 - Two-factor authentication, project-level permissions, teams.
 - OpenAPI document; WebSocket endpoints for live logs, terminal and metrics.
@@ -214,27 +275,29 @@ Last updated: 2026-12-07 (Phase 7: deployment sources), version 0.1.0 (unrelease
   reconciliation (for example, container IP changes).
 
 **Release pipeline**
-- The release workflow and the CI workflow have not run on GitHub yet: no
-  remote exists. The packaging steps were reproduced locally.
+- The release workflow and the CI workflow have not run on GitHub yet (the
+  repository is private and no run was triggered). The packaging steps were
+  reproduced locally.
 
 ## Tests
 
-`AMBIDEPLOY_DOCKER_TESTS=1 AMBIDEPLOY_NETWORK_TESTS=1 cargo test --workspace`
-passes all 116 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
+`AMBIDEPLOY_DOCKER_TESTS=1 AMBIDEPLOY_NETWORK_TESTS=1 AMBIDEPLOY_DB_TEST_ENGINES=all cargo test --workspace`
+passes all 135 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
 `cargo deny check` also pass (2026-12-07):
 
 | Suite | Tests |
 |---|---|
-| core (routing, domains, config, TLS types, models, Git/Compose validation) | 30 |
+| core (routing, domains, config, TLS types, models, Git/Compose validation, database engines, frames) | 36 |
 | proxy unit / end-to-end (Pingora against real backends, real TLS handshakes, HTTP/2) | 5 / 24 |
-| api unit / integration auth / TLS / sources and webhooks | 6 / 9 / 4 / 6 |
+| api unit / integration auth / TLS / sources and webhooks | 11 / 9 / 4 / 6 |
 | api engine against real Docker (Dockerfile app, Compose app) | 2 |
+| api databases and backups against real Docker / S3 client / dashboard pages | 1 / 1 / 1 |
 | acme (directories; Cloudflare client against a local mock API) | 3 |
-| database | 7 |
-| security (incl. certificate parsing) | 10 |
+| database | 8 |
+| security (certificate parsing, backup file format) | 12 |
 | dashboard | 3 |
-| worker unit / Docker integration (real Engine, labelled resources only) | 2 / 4 |
-| cli (systemd units) | 1 |
+| worker unit / Docker integration / every database engine (real Engine, labelled resources only) | 2 / 4 / 1 |
+| cli (systemd units, control-plane backup and restore) | 2 |
 
 `cargo audit`: no vulnerabilities; five unmaintained transitive crates (see
 [SECURITY.md](SECURITY.md)).
@@ -321,6 +384,31 @@ the run was 17.3 MB.
   acknowledged with `#[allow(deprecated)]` in two places.
 - 2026-12-07: `ambideploy dev` uses Let's Encrypt staging, so development
   never requests production certificates.
+- 2026-12-07 (Phase 8): Backup files use the STREAM construction from the
+  `aead` crate (AES-256-GCM, 64 KiB records, last-record flag in the nonce)
+  rather than one AEAD call per file. This lets dumps stream without being
+  buffered in memory while still detecting truncation and reordering. Keys
+  are derived per file (HKDF-SHA256 from the master key, random salt), so
+  nonces never repeat across files.
+- 2026-12-07 (Phase 8): Dumps run inside the database container with
+  `docker exec` and stream to core through the worker in length-prefixed
+  frames, ending with an explicit success frame. Plain HTTP streaming
+  cannot report a tool's exit status after the body has started.
+- 2026-12-07 (Phase 8): Core, not the worker, encrypts and stores backups.
+  The privileged worker never holds backup keys, and core already holds
+  the master key and the backups directory.
+- 2026-12-07 (Phase 8): Redis and Valkey restores install the RDB file as
+  the base of a fresh multi-part AOF (manifest written by the container
+  entrypoint on start). With `appendonly yes`, Redis 7 ignores `dump.rdb`
+  when no AOF exists, so copying the RDB file alone silently restores
+  nothing. This was found by the Docker test. Hence the minimum of Redis
+  and Valkey 7.
+- 2026-12-07 (Phase 8): S3 via `rusty-s3` (sans-IO SigV4 presigning) and the
+  existing hyper-rustls client, instead of the AWS SDK (a large dependency
+  tree) or a second HTTP/TLS stack.
+- 2026-12-07 (Phase 8): Control-plane restore is a CLI operation on a
+  stopped control plane. Replacing the SQLite file under a running core is
+  unsafe, so the dashboard only creates these backups.
 - 2026-12-07 (Phase 7): Git uses the `git` CLI in the worker instead of
   git2. git2 would link libgit2, OpenSSL and libssh2 (C code) into the single
   binary. The CLI gives OpenSSH's strict host-key checking, and its

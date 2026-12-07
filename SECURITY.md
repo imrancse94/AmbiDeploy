@@ -190,6 +190,30 @@ AmbiDeploy defends against:
   plane. The full dashboard is exposed only with `core.public_dashboard =
   true`.
 
+**Databases and backups**
+- Database containers come from fixed per-engine specifications. Users
+  cannot choose the image repository, command, mounts or capabilities.
+  Containers get no-new-privileges, a pids limit and optional memory/CPU
+  limits.
+- No database port is published unless an administrator sets an external
+  port. The project network is the only path otherwise.
+- Passwords are generated (32 random letters and digits), stored encrypted,
+  passed to containers only as environment variables, and shown only to
+  users who may deploy.
+- Dump and restore commands read credentials from the container
+  environment, never from command lines that could appear in logs.
+- Backups are encrypted before they touch disk: AES-256-GCM STREAM with a
+  per-file key. Truncation, reordering and modification are detected.
+  Files are 0600 in 0700 directories, and offsite copies are ciphertext
+  only.
+- Restores are administrator-only. They verify the whole file first and
+  take a safety backup of the current data.
+- Offsite endpoints must use HTTPS; plain HTTP is allowed only for a
+  storage server on the same host. Credentials are checked when saved and
+  stored encrypted.
+- Deleting a database keeps its volume unless the administrator explicitly
+  purges it. Backups are never deleted by deleting a database.
+
 **Supply chain**
 - `Cargo.lock` is committed and the toolchain is pinned.
 - CI runs `cargo audit` and `cargo deny check`: advisories, licenses, banned
@@ -221,6 +245,11 @@ AmbiDeploy defends against:
 - **Compose applications are recreated in place.** They do not get the
   side-by-side zero-downtime switch, and a failed Compose deployment cannot
   restore the previous containers.
+- **Backups use the master key.** Losing `/opt/ambideploy/secrets/master.key`
+  makes dashboard backups unreadable. Keep a passphrase-protected backup
+  (`ambideploy backup --passphrase-file`) or a copy of the key offline.
+- **Application volumes are not backed up**, only managed databases and the
+  control plane.
 - **No two-factor authentication** yet.
 - **Project-level permissions** are not enforced yet; roles apply globally.
 - **Not implemented yet:**

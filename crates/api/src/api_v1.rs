@@ -549,6 +549,238 @@ async fn delete_registry(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ---------------------------------------------------------------- databases
+
+#[derive(Deserialize)]
+struct DbListQuery {
+    project_id: Option<String>,
+}
+
+async fn list_databases(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Query(q): Query<DbListQuery>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(
+        crate::databases::list(&st, &u, q.project_id.as_deref()).await?
+    ))
+}
+
+async fn create_database(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Json(i): Json<crate::databases::DatabaseInput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    Ok((
+        StatusCode::ACCEPTED,
+        ok(crate::databases::create(&st, &u, i).await?),
+    ))
+}
+
+async fn get_database(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(crate::databases::get(&st, &u, &id).await?))
+}
+
+async fn update_database(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+    Json(i): Json<crate::databases::DatabaseSettingsInput>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(crate::databases::update(&st, &u, &id, i).await?))
+}
+
+#[derive(Deserialize)]
+struct PurgeQuery {
+    #[serde(default)]
+    purge: bool,
+}
+
+async fn delete_database(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+    Query(q): Query<PurgeQuery>,
+) -> ApiResult<StatusCode> {
+    crate::databases::delete(&st, &u, &id, q.purge).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn database_action(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path((id, action)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(crate::databases::action(&st, &u, &id, &action).await?))
+}
+
+async fn database_backups(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+    Path(id): Path<String>,
+    Query(p): Query<Page>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(st
+        .db
+        .list_backups(Some("database"), Some(&id), p.limit)
+        .await?))
+}
+
+async fn backup_database_now(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    u.require_write()?;
+    let db = st.db.get_database(&id).await?.ok_or(ApiError::NotFound)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        ok(crate::backup::start_database_backup(&st, &db, "manual", Some(&u)).await?),
+    ))
+}
+
+// ------------------------------------------------------------------ backups
+
+#[derive(Deserialize)]
+struct BackupQuery {
+    kind: Option<String>,
+    source_id: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: i64,
+}
+
+async fn list_backups(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+    Query(q): Query<BackupQuery>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(st
+        .db
+        .list_backups(q.kind.as_deref(), q.source_id.as_deref(), q.limit)
+        .await?))
+}
+
+async fn get_backup(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(st
+        .db
+        .get_backup(&id)
+        .await?
+        .ok_or(ApiError::NotFound)?))
+}
+
+async fn delete_backup(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    crate::backup::delete(&st, &u, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn verify_backup(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    u.require_write()?;
+    let b = st.db.get_backup(&id).await?.ok_or(ApiError::NotFound)?;
+    let header = crate::backup::verify(&st, &b).await?;
+    Ok(ok(json!({ "valid": true, "header": header })))
+}
+
+async fn restore_backup(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    crate::backup::start_restore(&st, &u, &id).await?;
+    Ok((StatusCode::ACCEPTED, ok(json!({ "started": true }))))
+}
+
+async fn download_backup(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let (name, len, body) = crate::backup::open_download(&st, &u, &id).await?;
+    let safe: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CONTENT_LENGTH, len.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{safe}\""),
+            ),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+async fn backup_control_plane_now(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    Ok((
+        StatusCode::ACCEPTED,
+        ok(crate::backup::start_control_plane_backup(&st, "manual", Some(&u)).await?),
+    ))
+}
+
+async fn get_backup_settings(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(crate::backup::cp_settings(&st).await?))
+}
+
+async fn put_backup_settings(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Json(i): Json<crate::backup::ControlPlaneSettings>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(crate::backup::put_cp_settings(&st, &u, i).await?))
+}
+
+async fn list_destinations(
+    State(st): State<AppState>,
+    ApiUser(_): ApiUser,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(st.db.list_backup_destinations().await?))
+}
+
+async fn create_destination(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Json(i): Json<crate::remote::DestinationInput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    Ok((
+        StatusCode::CREATED,
+        ok(crate::remote::create_destination(&st, &u, i).await?),
+    ))
+}
+
+async fn delete_destination(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    crate::remote::delete_destination(&st, &u, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn list_git_credentials(
     State(st): State<AppState>,
     ApiUser(_): ApiUser,
@@ -667,6 +899,33 @@ pub fn router() -> Router<AppState> {
             "/applications/{id}/webhook",
             get(get_webhook).post(rotate_webhook),
         )
+        .route("/databases", get(list_databases).post(create_database))
+        .route(
+            "/databases/{id}",
+            get(get_database)
+                .put(update_database)
+                .delete(delete_database),
+        )
+        .route("/databases/{id}/actions/{action}", post(database_action))
+        .route(
+            "/databases/{id}/backups",
+            get(database_backups).post(backup_database_now),
+        )
+        .route("/backups", get(list_backups))
+        .route("/backups/control-plane", post(backup_control_plane_now))
+        .route(
+            "/backups/settings",
+            get(get_backup_settings).put(put_backup_settings),
+        )
+        .route(
+            "/backups/destinations",
+            get(list_destinations).post(create_destination),
+        )
+        .route("/backups/destinations/{id}", delete(delete_destination))
+        .route("/backups/{id}", get(get_backup).delete(delete_backup))
+        .route("/backups/{id}/verify", post(verify_backup))
+        .route("/backups/{id}/restore", post(restore_backup))
+        .route("/backups/{id}/download", get(download_backup))
         .route("/registries", get(list_registries).post(create_registry))
         .route("/registries/{id}", delete(delete_registry))
         .route(

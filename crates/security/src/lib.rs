@@ -1,6 +1,7 @@
 //! Cryptographic primitives used across AmbiDeploy. Nothing here implements
 //! cryptography itself: it wraps audited RustCrypto crates with safe defaults.
 
+pub mod backup;
 pub mod certs;
 
 use std::io::Write;
@@ -87,6 +88,25 @@ pub fn random_token(bytes: usize) -> String {
     URL_SAFE_NO_PAD.encode(buf)
 }
 
+/// Random password of ASCII letters and digits (no characters that need
+/// escaping in URLs, shells or configuration files), via rejection
+/// sampling so every character is equally likely.
+pub fn random_alnum(len: usize) -> String {
+    const SET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut out = String::with_capacity(len);
+    let mut b = [0u8; 64];
+    while out.len() < len {
+        OsRng.fill_bytes(&mut b);
+        for x in b {
+            // 62 * 4 = 248: reject 248..=255 to avoid modulo bias.
+            if x < 248 && out.len() < len {
+                out.push(SET[(x % 62) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
 /// SHA-256 hex digest. Session ids and API tokens are stored hashed so a
 /// database leak does not yield usable credentials.
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -132,6 +152,8 @@ const ENVELOPE_VERSION: u8 = 1;
 /// be moved to another row and still decrypt.
 pub struct SecretBox {
     cipher: Aes256Gcm,
+    /// Root key for backup files, derived from the master key.
+    backup_root: [u8; 32],
 }
 
 impl std::fmt::Debug for SecretBox {
@@ -150,6 +172,7 @@ impl SecretBox {
         }
         Ok(Self {
             cipher: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key)),
+            backup_root: backup::master_backup_root(key),
         })
     }
 
@@ -157,6 +180,11 @@ impl SecretBox {
         let mut k = [0u8; KEY_LEN];
         OsRng.fill_bytes(&mut k);
         k
+    }
+
+    /// Secret for encrypting backups with this installation's master key.
+    pub fn backup_secret(&self) -> backup::BackupSecret {
+        backup::BackupSecret::Master(self.backup_root)
     }
 
     /// Load the key file, refusing world/group-readable files on Unix.

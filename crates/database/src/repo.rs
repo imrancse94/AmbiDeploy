@@ -410,6 +410,13 @@ impl Db {
         if apps > 0 {
             return Err(DbError::Conflict("project still has applications".into()));
         }
+        let dbs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM databases WHERE project_id = ?")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?;
+        if dbs > 0 {
+            return Err(DbError::Conflict("project still has databases".into()));
+        }
         let n = sqlx::query("DELETE FROM projects WHERE id = ?")
             .bind(id)
             .execute(&self.pool)

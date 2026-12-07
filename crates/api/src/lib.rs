@@ -4,14 +4,18 @@
 
 pub mod api_v1;
 pub mod auth;
+pub mod backup;
+pub mod databases;
 pub mod engine;
 pub mod error;
 pub mod internal;
 pub mod monitor;
+pub mod remote;
 pub mod service;
 pub mod state;
 pub mod tls;
 pub mod ui;
+pub mod ui_data;
 pub mod webhook;
 pub mod worker_client;
 
@@ -68,6 +72,7 @@ async fn origin_guard(req: Request, next: Next) -> Response {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .merge(ui::router())
+        .merge(ui_data::router())
         .nest("/api/v1", api_v1::router())
         .layer(middleware::from_fn(origin_guard))
         .layer(middleware::from_fn(security_headers))
@@ -126,6 +131,11 @@ pub async fn serve(opts: CoreOptions) -> anyhow_lite::Result<()> {
 
     tokio::spawn(engine::run(state.clone()));
     tokio::spawn(tls::run(state.clone()));
+    tokio::spawn(backup::scheduler(state.clone()));
+    {
+        let st = state.clone();
+        tokio::spawn(async move { databases::reconcile(&st).await });
+    }
     {
         let st = state.clone();
         let sock = cfg.proxy.routes_socket.clone();

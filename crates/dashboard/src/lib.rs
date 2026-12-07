@@ -5,6 +5,7 @@
 //! there are no placeholder widgets. All dynamic text is HTML-escaped by
 //! Leptos.
 
+pub mod data;
 pub mod pages;
 
 use leptos::prelude::*;
@@ -36,6 +37,8 @@ const NAV: &[(&str, &str, &str)] = &[
     ("proxy", "/proxy", "Reverse Proxy"),
     ("domains", "/domains", "Domains"),
     ("certificates", "/certificates", "SSL Certificates"),
+    ("databases", "/databases", "Databases"),
+    ("backups", "/backups", "Backups"),
     ("registries", "/registries", "Registries"),
     ("audit", "/audit", "Audit Log"),
 ];

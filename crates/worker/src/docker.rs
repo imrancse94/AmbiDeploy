@@ -61,7 +61,7 @@ pub type OpResult<T> = Result<T, WorkerOpError>;
 
 #[derive(Clone)]
 pub struct DockerOps {
-    docker: Docker,
+    pub(crate) docker: Docker,
     upstream_mode: UpstreamMode,
     ingress: std::sync::Arc<Vec<String>>,
 }
@@ -291,7 +291,7 @@ impl DockerOps {
         })
     }
 
-    async fn ensure_network(&self, name: &str, project_id: &str) -> OpResult<()> {
+    pub(crate) async fn ensure_network(&self, name: &str, project_id: &str) -> OpResult<()> {
         match self
             .docker
             .inspect_network(
@@ -337,6 +337,11 @@ impl DockerOps {
     /// Create the named volume if needed. An existing volume with that name
     /// must carry the AmbiDeploy owner label.
     pub async fn ensure_volume(&self, name: &str, app_id: &str) -> OpResult<()> {
+        self.ensure_volume_with(name, APP_LABEL, app_id).await
+    }
+
+    /// `ensure_volume` with an explicit ownership label (`key` = `id`).
+    pub(crate) async fn ensure_volume_with(&self, name: &str, key: &str, id: &str) -> OpResult<()> {
         validate_volume_ref(name).map_err(|e| WorkerOpError::Invalid(e.to_string()))?;
         match self.docker.inspect_volume(name).await {
             Ok(v) => {
@@ -355,7 +360,7 @@ impl DockerOps {
                         name: Some(name.to_string()),
                         labels: Some(HashMap::from([
                             (OWNER_LABEL.to_string(), "true".to_string()),
-                            (APP_LABEL.to_string(), app_id.to_string()),
+                            (key.to_string(), id.to_string()),
                         ])),
                         ..Default::default()
                     })

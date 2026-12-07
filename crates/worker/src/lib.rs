@@ -7,6 +7,7 @@
 
 pub mod build;
 pub mod compose;
+pub mod database;
 pub mod docker;
 
 use std::path::Path;
@@ -26,8 +27,8 @@ mod bytes_crate {
 }
 
 use ambideploy_core::worker_api::{
-    BuildEvent, BuildRequest, ComposeRequest, LogsResponse, PruneImagesRequest, PullRequest,
-    RunRequest, StopRequest, WorkerError,
+    BuildEvent, BuildRequest, ComposeRequest, DatabaseRequest, LogsResponse, PruneImagesRequest,
+    PullRequest, RunRequest, StopRequest, WorkerError,
 };
 
 use crate::docker::{DockerOps, WorkerOpError};
@@ -160,6 +161,40 @@ async fn auth(State(st): State<WorkerState>, req: Request, next: Next) -> Respon
     next.run(req).await
 }
 
+async fn database_dump(State(s): State<WorkerState>, AxPath(id): AxPath<String>) -> Response {
+    let (tx, rx) = mpsc::channel::<bytes_crate::Bytes>(16);
+    tokio::spawn(async move { s.docker.dump_database(&id, tx).await });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        let b = rx.recv().await?;
+        Some((Ok::<_, std::io::Error>(b), rx))
+    });
+    Response::builder()
+        .header("content-type", "application/octet-stream")
+        .body(axum::body::Body::from_stream(stream))
+        .expect("static response")
+}
+
+async fn database_restore(
+    State(s): State<WorkerState>,
+    AxPath(id): AxPath<String>,
+    body: axum::body::Body,
+) -> Response {
+    match s
+        .docker
+        .restore_database(&id, body.into_data_stream())
+        .await
+    {
+        Ok(r) => Json(r).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PurgeQuery {
+    #[serde(default)]
+    purge: bool,
+}
+
 #[derive(Deserialize)]
 struct ListQuery {
     app_id: Option<String>,
@@ -185,6 +220,35 @@ pub fn router(state: WorkerState) -> Router {
                 s.docker.prune_images(&r).await.map(|n| Json(serde_json::json!({ "removed": n })))
             }),
         )
+        .route(
+            "/v1/databases",
+            post(|State(s): State<WorkerState>, Json(r): Json<DatabaseRequest>| async move {
+                s.docker.ensure_database(&r).await.map(Json)
+            }),
+        )
+        .route(
+            "/v1/databases/{id}",
+            get(|State(s): State<WorkerState>, AxPath(id): AxPath<String>| async move {
+                s.docker.database_status(&id).await.map(Json)
+            })
+            .delete(|State(s): State<WorkerState>, AxPath(id): AxPath<String>, Query(q): Query<PurgeQuery>| async move {
+                s.docker.remove_database(&id, q.purge).await.map(|_| StatusCode::NO_CONTENT)
+            }),
+        )
+        .route(
+            "/v1/databases/{id}/start",
+            post(|State(s): State<WorkerState>, AxPath(id): AxPath<String>| async move {
+                s.docker.start_database(&id).await.map(Json)
+            }),
+        )
+        .route(
+            "/v1/databases/{id}/stop",
+            post(|State(s): State<WorkerState>, AxPath(id): AxPath<String>| async move {
+                s.docker.stop_database(&id).await.map(Json)
+            }),
+        )
+        .route("/v1/databases/{id}/dump", post(database_dump))
+        .route("/v1/databases/{id}/restore", post(database_restore))
         .route(
             "/v1/containers",
             get(|State(s): State<WorkerState>, Query(q): Query<ListQuery>| async move {

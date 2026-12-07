@@ -9,7 +9,8 @@ publish.workspace = true
 
 [dependencies]
 argon2.workspace = true
-aes-gcm.workspace = true
+aes-gcm = { workspace = true, features = ["stream"] }
+hkdf.workspace = true
 rand.workspace = true
 sha2.workspace = true
 hmac.workspace = true

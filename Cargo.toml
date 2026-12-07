@@ -53,6 +53,9 @@ futures-util = "0.3"
 # security
 argon2 = { version = "0.5", features = ["std"] }
 aes-gcm = "0.10"
+hkdf = "0.12"
+rusty-s3 = { version = "0.10", default-features = false, features = ["rustcrypto", "full"] }
+url = "2"
 rand = "0.8"
 sha2 = "0.10"
 hmac = "0.12"
@@ -74,6 +77,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 idna = "1.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 toml = "0.9"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 
 [profile.release]

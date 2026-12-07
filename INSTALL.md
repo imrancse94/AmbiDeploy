@@ -190,9 +190,22 @@ Automatic certificates have not yet been verified against a real CA (see
 ### Upgrading
 
 Download the new release as above and run `sudo ./ambideploy install` again.
-Secrets, configuration, the database and application containers are kept. Back
-up `/opt/ambideploy/data` and `/opt/ambideploy/secrets` first: an automated
-`ambideploy update` with pre-update backup and rollback is not implemented yet.
+Secrets, configuration, the database and application containers are kept.
+Take a backup first: an automated `ambideploy update` with pre-update backup
+and rollback is not implemented yet.
+
+```bash
+sudo ambideploy backup -o /root/before-upgrade.ambibak --passphrase-file /root/backup.pass
+```
+
+### Backups
+
+Managed databases and the control plane are backed up from the dashboard
+(**Backups**, and each database's page) on a schedule, with optional
+S3-compatible offsite copies. `ambideploy backup` and `ambideploy restore`
+work on the server itself. See
+[docs/databases-and-backups.md](docs/databases-and-backups.md), including
+disaster recovery on a new server.
 
 ### Removing AmbiDeploy
 

@@ -228,3 +228,67 @@ pub struct AcmeOrder {
     pub next_attempt_at: i64,
     pub updated_at: i64,
 }
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct ManagedDatabase {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub engine: String,
+    pub version: String,
+    pub db_name: String,
+    pub username: String,
+    #[serde(skip)]
+    pub password_enc: String,
+    #[serde(skip)]
+    pub root_password_enc: String,
+    pub status: String,
+    pub status_message: Option<String>,
+    pub container_id: Option<String>,
+    pub image_id: Option<String>,
+    pub public_port: Option<i64>,
+    pub cpu_limit_millis: Option<i64>,
+    pub memory_limit_mb: Option<i64>,
+    pub backup_interval_hours: Option<i64>,
+    pub backup_retention: i64,
+    pub backup_destination_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct BackupDestination {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub access_key: String,
+    #[serde(skip)]
+    pub secret_enc: String,
+    pub path_style: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct Backup {
+    pub id: String,
+    pub kind: String,
+    pub source_id: Option<String>,
+    pub source_name: String,
+    pub engine: Option<String>,
+    pub trigger: String,
+    pub status: String,
+    pub message: Option<String>,
+    pub file_name: Option<String>,
+    pub size_bytes: Option<i64>,
+    pub sha256: Option<String>,
+    pub destination_id: Option<String>,
+    pub remote_key: Option<String>,
+    pub remote_status: Option<String>,
+    pub created_by: Option<String>,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+}

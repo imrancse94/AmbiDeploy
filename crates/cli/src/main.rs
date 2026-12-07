@@ -5,6 +5,7 @@
 //! dashboard, no Docker access), `serve proxy` (Pingora, no Docker or DB
 //! access).
 
+mod backup_cmd;
 mod client;
 mod dev;
 mod docker_init;
@@ -105,6 +106,30 @@ enum Cmd {
     },
     /// Check the local environment for problems
     Doctor {
+        #[arg(long, env = "AMBIDEPLOY_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Back up the control plane (database, configuration) to a file
+    Backup {
+        /// Output file (default: ./ambideploy-control-plane-<time>.tar.gz.ambibak)
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+        /// Protect with this passphrase (file) and include the master key, so
+        /// the backup can rebuild the installation on a new server
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        #[arg(long, env = "AMBIDEPLOY_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Restore a control-plane backup (stop AmbiDeploy first)
+    Restore {
+        file: PathBuf,
+        /// Passphrase file for portable backups
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        /// Verify the backup and show its contents without changing anything
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long, env = "AMBIDEPLOY_CONFIG")]
         config: Option<PathBuf>,
     },
@@ -530,6 +555,19 @@ fn main() -> ExitCode {
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         }
+        Cmd::Backup {
+            output,
+            passphrase_file,
+            config,
+        } => Config::load(config.as_deref())
+            .and_then(|c| backup_cmd::backup(&c, output, passphrase_file.as_deref())),
+        Cmd::Restore {
+            file,
+            passphrase_file,
+            dry_run,
+            config,
+        } => Config::load(config.as_deref())
+            .and_then(|c| backup_cmd::restore(&c, &file, passphrase_file.as_deref(), dry_run)),
         Cmd::Doctor { config } => Config::load(config.as_deref()).and_then(|c| doctor(&c)),
         Cmd::App { cmd } => client::app(cmd),
         Cmd::Proxy { cmd } => client::proxy(cmd),

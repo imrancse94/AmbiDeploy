@@ -23,10 +23,22 @@ leptos.workspace = true
 sysinfo = { version = "0.40", default-features = false, features = ["system", "disk"] }
 thiserror.workspace = true
 base64.workspace = true
+hyper.workspace = true
+http-body-util.workspace = true
+bytes = "1"
+flate2.workspace = true
+tar.workspace = true
+sha2.workspace = true
+hex.workspace = true
+futures-util.workspace = true
+rusty-s3.workspace = true
+url.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
 
 [dev-dependencies]
 sqlx.workspace = true
 ambideploy-worker.workspace = true
 tower = { workspace = true }
-http-body-util.workspace = true
 rcgen.workspace = true
+bollard.workspace = true

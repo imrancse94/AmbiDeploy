@@ -16,11 +16,13 @@ Rust, with its own reverse proxy built on [Cloudflare Pingora](https://github.co
 >   pasted Dockerfiles and Docker Compose
 > - GitHub and GitLab push webhooks, and signed deploy hooks for CI
 > - HTTP and HTTPS routing, authentication and the dashboard
+> - managed PostgreSQL, MySQL, MariaDB, Redis, Valkey and MongoDB, with
+>   encrypted scheduled backups, S3-compatible offsite copies and restore
+> - control-plane backup and restore (`ambideploy backup` / `restore`)
 >
 > Automatic certificate issuance has not yet been run against a real CA.
-> Database provisioning, backups and multi-server support are **not
-> implemented yet**. [PROGRESS.md](PROGRESS.md) lists exactly what is done
-> and what is pending.
+> Multi-server support is **not implemented yet**.
+> [PROGRESS.md](PROGRESS.md) lists exactly what is done and what is pending.
 
 ## Install on a VPS (one command)
 
@@ -112,6 +114,7 @@ cargo deny check
 
 - [INSTALL.md](INSTALL.md): native and Docker Compose installation, upgrading, removal
 - [docs/deploying.md](docs/deploying.md): images, Git, Compose, webhooks, private registries, GitHub Actions
+- [docs/databases-and-backups.md](docs/databases-and-backups.md): managed databases, backups, offsite storage, restore and disaster recovery
 - [ARCHITECTURE.md](ARCHITECTURE.md): components, security boundaries, routing and deployment design
 - [SECURITY.md](SECURITY.md): threat model, hardening and how to report vulnerabilities
 - [PROGRESS.md](PROGRESS.md): implemented features, pending work and measured benchmarks

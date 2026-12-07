@@ -433,6 +433,135 @@ pub struct WorkerError {
     pub error: String,
 }
 
+// ---------------------------------------------------------------- databases
+
+/// Create (or re-create with new settings) a managed database container.
+/// The data volume is kept across re-creation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatabaseRequest {
+    pub database_id: String,
+    pub project_id: String,
+    /// Network alias on the project network.
+    pub name: String,
+    pub engine: crate::dbengine::DbEngine,
+    pub version: String,
+    pub credentials: crate::dbengine::DbCredentials,
+    pub cpu_millis: Option<u32>,
+    pub memory_mb: Option<u32>,
+    /// Publish the port on all host interfaces (explicit external access).
+    pub public_port: Option<u16>,
+    /// Pull the image even if a local copy exists (version updates).
+    #[serde(default)]
+    pub pull: bool,
+}
+
+/// Host ports external database access may not use.
+pub const RESERVED_HOST_PORTS: [u16; 3] = [80, 443, 8000];
+
+impl DatabaseRequest {
+    pub fn validate(&self) -> Result<(), CoreError> {
+        validate_ids(&[&self.database_id, &self.project_id])?;
+        validate_resource_name(&self.name)?;
+        crate::dbengine::validate_engine_version(self.engine, &self.version)?;
+        self.credentials.validate(self.engine)?;
+        if let Some(c) = self.cpu_millis
+            && !(10..=256_000).contains(&c)
+        {
+            return Err(CoreError::InvalidName("cpu limit out of range".into()));
+        }
+        if let Some(m) = self.memory_mb
+            && !(64..=1_048_576).contains(&m)
+        {
+            return Err(CoreError::InvalidName(
+                "databases need a memory limit of at least 64 MiB".into(),
+            ));
+        }
+        if let Some(p) = self.public_port
+            && (p < 1024 || RESERVED_HOST_PORTS.contains(&p))
+        {
+            return Err(CoreError::InvalidUpstream(
+                "external port must be 1024-65535 and not 8000".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatabaseStatus {
+    pub container_id: String,
+    pub image_id: String,
+    pub running: bool,
+    pub state: String,
+    /// Docker health status: starting, healthy, unhealthy.
+    pub health: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestoreResult {
+    /// Last lines the restore tool printed (stderr and stdout).
+    pub output: Vec<String>,
+}
+
+/// Framing for binary worker streams (database dumps). Each frame is a
+/// tag byte and a big-endian u32 length. A stream is only complete if it
+/// ends with an `END_OK` frame, so a dropped connection or a failed dump
+/// can never be mistaken for a complete backup.
+pub mod frame {
+    pub const DATA: u8 = b'D';
+    /// Terminal: the operation failed; payload is a UTF-8 message.
+    pub const END_ERR: u8 = b'E';
+    /// Terminal: success; payload is a UTF-8 summary (tool output).
+    pub const END_OK: u8 = b'K';
+    pub const MAX_FRAME: usize = 1024 * 1024;
+
+    pub fn encode(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(payload.len() + 5);
+        v.push(tag);
+        v.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    /// Incremental decoder: feed bytes, take complete frames.
+    #[derive(Default)]
+    pub struct Decoder {
+        buf: Vec<u8>,
+    }
+
+    impl Decoder {
+        pub fn push(&mut self, data: &[u8]) {
+            self.buf.extend_from_slice(data);
+        }
+
+        /// The next complete frame, if any.
+        pub fn next_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>, String> {
+            if self.buf.len() < 5 {
+                return Ok(None);
+            }
+            let tag = self.buf[0];
+            if ![DATA, END_ERR, END_OK].contains(&tag) {
+                return Err("corrupt stream frame".into());
+            }
+            let len =
+                u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]) as usize;
+            if len > MAX_FRAME {
+                return Err("stream frame too large".into());
+            }
+            if self.buf.len() < 5 + len {
+                return Ok(None);
+            }
+            let payload = self.buf[5..5 + len].to_vec();
+            self.buf.drain(..5 + len);
+            Ok(Some((tag, payload)))
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.buf.is_empty()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,5 +663,68 @@ mod tests {
     fn names() {
         assert_eq!(req().container_name(), "ambi-web-abcdef12-0");
         assert_eq!(req().network_name(), "ambideploy-p-111111112222");
+    }
+
+    #[test]
+    fn frames_roundtrip_in_pieces() {
+        let mut wire = frame::encode(frame::DATA, b"hello");
+        wire.extend(frame::encode(frame::DATA, b""));
+        wire.extend(frame::encode(frame::END_OK, b"done"));
+        let mut d = frame::Decoder::default();
+        let mut got = Vec::new();
+        for b in wire {
+            d.push(&[b]);
+            while let Some(f) = d.next_frame().unwrap() {
+                got.push(f);
+            }
+        }
+        assert_eq!(
+            got,
+            vec![
+                (frame::DATA, b"hello".to_vec()),
+                (frame::DATA, vec![]),
+                (frame::END_OK, b"done".to_vec())
+            ]
+        );
+        assert!(d.is_empty());
+        let mut d = frame::Decoder::default();
+        d.push(b"X\0\0\0\0");
+        assert!(d.next_frame().is_err());
+        let mut d = frame::Decoder::default();
+        d.push(&[frame::DATA, 0xff, 0xff, 0xff, 0xff]);
+        assert!(d.next_frame().is_err());
+    }
+
+    #[test]
+    fn database_request_validation() {
+        let mut r = DatabaseRequest {
+            database_id: "0f1e2d3c-4b5a".into(),
+            project_id: "p-1".into(),
+            name: "main-db".into(),
+            engine: crate::dbengine::DbEngine::Postgres,
+            version: "17".into(),
+            credentials: crate::dbengine::DbCredentials {
+                database: "app".into(),
+                username: "app".into(),
+                password: "a".repeat(20),
+                root_password: "b".repeat(20),
+            },
+            cpu_millis: None,
+            memory_mb: Some(256),
+            public_port: None,
+            pull: false,
+        };
+        r.validate().unwrap();
+        r.public_port = Some(8000);
+        assert!(r.validate().is_err());
+        r.public_port = Some(22);
+        assert!(r.validate().is_err());
+        r.public_port = Some(15432);
+        r.validate().unwrap();
+        r.version = "latest".into();
+        assert!(r.validate().is_err());
+        r.version = "17".into();
+        r.memory_mb = Some(8);
+        assert!(r.validate().is_err());
     }
 }

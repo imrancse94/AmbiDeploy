@@ -3,6 +3,7 @@
 
 pub mod compose;
 pub mod config;
+pub mod dbengine;
 pub mod domain;
 pub mod error;
 pub mod model;

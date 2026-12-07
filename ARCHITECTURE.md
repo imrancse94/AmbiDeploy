@@ -224,6 +224,55 @@ same time:
 - GitHub and GitLab must be able to reach the dashboard's public URL for
   webhooks to work.
 
+## Databases and backups
+
+Managed databases are containers the worker builds from fixed per-engine
+specifications (`ambideploy_core::dbengine`). A request names only:
+
+- the engine and a version tag
+- generated credentials
+- limits
+- an optional external port
+
+Image, entrypoint, health check, mount point and dump commands are never
+taken from users. Each database runs on its project network under its name
+as alias, with a labelled data volume (`ambi-v-<id>-data`). The volume
+survives container re-creation and is removed only on an explicit purge.
+On startup, core re-creates the containers of databases whose container has
+gone (`databases::reconcile`).
+
+Backups:
+
+- **Dump.** The worker runs the engine's dump tool with `docker exec`.
+  Credentials come from the container environment, never the command line.
+  It streams stdout to core in length-prefixed frames
+  (`worker_api::frame`). A stream counts as complete only when it ends
+  with an `END_OK` frame, which the worker sends only if the tool exited 0.
+- **Encrypt.** Core gzips SQL dumps and encrypts the stream
+  (`ambideploy_security::backup`: AES-256-GCM STREAM, 64 KiB records,
+  per-file key derived from the master key with HKDF and a random salt).
+  It writes `*.part`, fsyncs and renames. The SHA-256 is stored in the
+  `backups` table.
+- **Restore.** Core verifies the whole file first, then takes a
+  `pre_restore` safety backup. It streams the decrypted dump as the request
+  body into the worker, which pipes it into the restore tool's stdin.
+  Redis and Valkey restore by writing the RDB file and restarting; the
+  container entrypoint installs it as the base of a fresh multi-part AOF.
+- **Offsite.** `remote.rs` signs S3 requests with presigned SigV4 URLs
+  (rusty-s3) and sends them with hyper-rustls. Uploads are single PUTs up
+  to 64 MiB and multipart (16 MiB parts) above that. Missing local files
+  are fetched back for verify and restore.
+- **Control plane.** A `VACUUM INTO` snapshot of SQLite plus the
+  configuration, in a gzip tar, encrypted the same way. `ambideploy backup
+  --passphrase-file` adds the master key and encrypts with an Argon2id key
+  from the passphrase instead (portable, for disaster recovery).
+  `ambideploy restore` runs only while core is stopped, and it keeps the
+  replaced database and key.
+- **Scheduling.** A loop in core runs once a minute and starts due backups
+  one at a time. A per-source lock prevents a backup and a restore running
+  together. Backups left running by a crash are marked failed, and stray
+  `*.part` files are removed at startup.
+
 ## HTTPS and certificates
 
 ```text
@@ -299,6 +348,15 @@ Encryption and hashing:
   (`setting:acme.cloudflare_token`) are encrypted the same way.
 - Passwords are hashed with Argon2id (19 MiB memory, t=2).
 - Session IDs and API tokens are stored only as SHA-256 hashes.
+- Database passwords (AAD `database:<id>:password` / `:root`) and S3
+  secret keys (`backup-destination:<id>`) are encrypted like environment
+  variables.
+- Backup files: see "Databases and backups". Their key is derived from the
+  master key, so restoring on another server needs that key, or a
+  passphrase backup that carries it.
+
+Backups live in `/opt/ambideploy/backups/{databases/<id>,control-plane}/`
+(owner `ambideploy`, directories 0700, files 0600).
 
 ## Decisions
 

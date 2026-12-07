@@ -215,6 +215,122 @@ impl WorkerClient {
     }
 }
 
+impl WorkerClient {
+    pub async fn ensure_database(
+        &self,
+        req: &DatabaseRequest,
+    ) -> Result<DatabaseStatus, WorkerClientError> {
+        // Includes pulling the image on first use.
+        self.call(
+            "POST",
+            "/v1/databases",
+            Some(req),
+            Duration::from_secs(1800),
+        )
+        .await?
+        .ok_or_else(|| WorkerClientError::Decode("empty".into()))
+    }
+
+    pub async fn database_status(&self, id: &str) -> Result<DatabaseStatus, WorkerClientError> {
+        self.call(
+            "GET",
+            &format!("/v1/databases/{}", enc(id)),
+            None::<&()>,
+            Duration::from_secs(30),
+        )
+        .await?
+        .ok_or_else(|| WorkerClientError::Decode("empty".into()))
+    }
+
+    /// `action` is `start` or `stop`.
+    pub async fn database_action(
+        &self,
+        id: &str,
+        action: &str,
+    ) -> Result<DatabaseStatus, WorkerClientError> {
+        let action = if action == "start" { "start" } else { "stop" };
+        self.call(
+            "POST",
+            &format!("/v1/databases/{}/{action}", enc(id)),
+            None::<&()>,
+            Duration::from_secs(180),
+        )
+        .await?
+        .ok_or_else(|| WorkerClientError::Decode("empty".into()))
+    }
+
+    pub async fn remove_database(&self, id: &str, purge: bool) -> Result<(), WorkerClientError> {
+        self.call::<serde_json::Value>(
+            "DELETE",
+            &format!("/v1/databases/{}?purge={purge}", enc(id)),
+            None::<&()>,
+            Duration::from_secs(180),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Start a dump; the response body is the framed stream (see
+    /// `worker_api::frame`).
+    pub async fn dump_database(
+        &self,
+        id: &str,
+    ) -> Result<hyper::body::Incoming, WorkerClientError> {
+        let r = ipc::request_stream(
+            &self.socket,
+            "POST",
+            &format!("/v1/databases/{}/dump", enc(id)),
+            &self.token,
+            "application/json",
+            http_body_util::Empty::<bytes::Bytes>::new(),
+        )
+        .await
+        .map_err(|e| WorkerClientError::Unreachable(e.to_string()))?;
+        self.stream_ok(r).await
+    }
+
+    /// Stream a plaintext dump into the database's restore tool.
+    pub async fn restore_database<B>(
+        &self,
+        id: &str,
+        body: B,
+    ) -> Result<RestoreResult, WorkerClientError>
+    where
+        B: hyper::body::Body<Data = bytes::Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let r = ipc::request_stream(
+            &self.socket,
+            "POST",
+            &format!("/v1/databases/{}/restore", enc(id)),
+            &self.token,
+            "application/octet-stream",
+            body,
+        )
+        .await
+        .map_err(|e| WorkerClientError::Unreachable(e.to_string()))?;
+        let body = self.stream_ok(r).await?;
+        let bytes = ipc::read_bounded(body).await;
+        serde_json::from_slice(&bytes).map_err(|e| WorkerClientError::Decode(e.to_string()))
+    }
+
+    async fn stream_ok(
+        &self,
+        r: hyper::Response<hyper::body::Incoming>,
+    ) -> Result<hyper::body::Incoming, WorkerClientError> {
+        let status = r.status().as_u16();
+        let body = r.into_body();
+        if (200..300).contains(&status) {
+            return Ok(body);
+        }
+        let b = ipc::read_bounded(body).await;
+        let message = serde_json::from_slice::<WorkerError>(&b)
+            .map(|e| e.error)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&b).chars().take(300).collect());
+        Err(WorkerClientError::Rejected { status, message })
+    }
+}
+
 /// Container ids/names are `[A-Za-z0-9_.-]`; anything else is rejected by
 /// replacing it so it can never alter the request path.
 fn enc(s: &str) -> String {
