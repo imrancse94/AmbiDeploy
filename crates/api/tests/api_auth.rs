@@ -384,6 +384,16 @@ async fn input_validation_and_domain_conflicts() {
         let r = call(&st, "POST", &uri, Some(json!({"domain": bad})), &h).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
     }
+    // HTTPS redirects are refused until the HTTPS listener exists.
+    let r = call(
+        &st,
+        "POST",
+        &uri,
+        Some(json!({"domain": "tls.example.com", "redirect_https": true})),
+        &h,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
     assert_eq!(
         call(
             &st,
