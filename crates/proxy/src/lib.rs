@@ -1,1 +1,510 @@
+//! AmbiDeploy reverse proxy built on Cloudflare Pingora.
+//!
+//! * Routing: lock-free reads of an immutable [`RoutingTable`] via ArcSwap.
+//! * Never accepts client-chosen upstreams: the destination always comes
+//!   from the validated routing table.
+//! * Unknown hosts get a static 404; no healthy upstream gets a 503.
+//! * The proxy has no Docker or database access. Routes arrive from the
+//!   control plane over an authenticated Unix socket ([`sync`]).
 
+pub mod admin;
+pub mod health;
+pub mod metrics;
+pub mod pages;
+pub mod sync;
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use pingora::http::{RequestHeader, ResponseHeader};
+use pingora::prelude::*;
+use pingora::protocols::Digest;
+use pingora::proxy::{FailToProxy, ProxyHttp, Session};
+use pingora::upstreams::peer::HttpPeer;
+
+use ambideploy_core::config::ProxyConfig;
+use ambideploy_core::domain::normalize_request_host;
+use ambideploy_core::routing::{CompiledRoute, SharedRoutingTable, UpstreamPolicy};
+
+use crate::health::HealthState;
+use crate::metrics::Metrics;
+
+/// Max attempts (first try + retries on connect failure to other upstreams).
+const MAX_TRIES: usize = 3;
+const ACME_CHALLENGE_PREFIX: &str = "/.well-known/acme-challenge/";
+
+/// A trusted proxy network (CIDR).
+#[derive(Debug, Clone, Copy)]
+pub struct IpNet {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl IpNet {
+    pub fn parse(s: &str) -> Option<Self> {
+        let (a, p) = match s.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (s, None),
+        };
+        let addr: IpAddr = a.trim().parse().ok()?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match p {
+            Some(p) => p.trim().parse::<u8>().ok().filter(|p| *p <= max)?,
+            None => max,
+        };
+        Some(Self { addr, prefix })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip) {
+            (IpAddr::V4(n), IpAddr::V4(i)) => {
+                let mask = if self.prefix == 0 { 0 } else { u32::MAX << (32 - self.prefix) };
+                (u32::from(n) & mask) == (u32::from(i) & mask)
+            }
+            (IpAddr::V6(n), IpAddr::V6(i)) => {
+                let mask = if self.prefix == 0 { 0 } else { u128::MAX << (128 - self.prefix) };
+                (u128::from(n) & mask) == (u128::from(i) & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
+pub struct ProxyState {
+    pub table: SharedRoutingTable,
+    pub health: Arc<HealthState>,
+    pub metrics: Arc<Metrics>,
+    pub cfg: ProxyConfig,
+    pub trusted: Vec<IpNet>,
+}
+
+impl ProxyState {
+    pub fn new(cfg: ProxyConfig) -> Arc<Self> {
+        let trusted = cfg
+            .trusted_proxies
+            .iter()
+            .filter_map(|s| {
+                let n = IpNet::parse(s);
+                if n.is_none() {
+                    tracing::warn!(entry = %s, "ignoring invalid trusted_proxies entry");
+                }
+                n
+            })
+            .collect();
+        Arc::new(Self {
+            table: SharedRoutingTable::new(UpstreamPolicy {
+                allow_loopback: cfg.allow_loopback_upstreams,
+            }),
+            health: Arc::new(HealthState::new(cfg.health_check_failures)),
+            metrics: Arc::new(Metrics::default()),
+            trusted,
+            cfg,
+        })
+    }
+
+    fn is_trusted(&self, ip: IpAddr) -> bool {
+        self.trusted.iter().any(|n| n.contains(ip))
+    }
+}
+
+pub struct AmbiProxy {
+    pub state: Arc<ProxyState>,
+}
+
+#[derive(Default)]
+pub struct Ctx {
+    start: Option<Instant>,
+    host: String,
+    route: Option<Arc<CompiledRoute>>,
+    upstream: Option<SocketAddr>,
+    tried: Vec<SocketAddr>,
+    body_limit: u64,
+    body_seen: u64,
+    client_ip: Option<IpAddr>,
+    tls: bool,
+    counted_active: bool,
+    status: u16,
+}
+
+/// Host from the `Host` header (HTTP/1.1) or the URI authority (HTTP/2).
+/// Multiple Host headers are rejected (`None`).
+fn request_host(req: &RequestHeader) -> Result<Option<String>, ()> {
+    let mut hosts = req.headers.get_all(http::header::HOST).iter();
+    let header = hosts.next();
+    if hosts.next().is_some() {
+        return Err(());
+    }
+    let raw = match header {
+        Some(h) => h.to_str().map_err(|_| ())?.to_string(),
+        None => match req.uri.authority() {
+            Some(a) => a.as_str().to_string(),
+            None => return Ok(None),
+        },
+    };
+    // If both are present on HTTP/1 absolute-form, they must agree.
+    if let (Some(a), Some(h)) = (req.uri.authority(), header)
+        && !a.as_str().eq_ignore_ascii_case(h.to_str().unwrap_or(""))
+    {
+        return Err(());
+    }
+    Ok(normalize_request_host(&raw))
+}
+
+async fn respond_html(session: &mut Session, status: u16, body: &'static str) -> Result<()> {
+    let mut resp = ResponseHeader::build(status, Some(4))?;
+    resp.insert_header("content-type", "text/html; charset=utf-8")?;
+    resp.insert_header("content-length", body.len().to_string())?;
+    resp.insert_header("cache-control", "no-store")?;
+    resp.insert_header("x-content-type-options", "nosniff")?;
+    session.set_keepalive(None);
+    session.write_response_header(Box::new(resp), false).await?;
+    session.write_response_body(Some(Bytes::from_static(body.as_bytes())), true).await?;
+    Ok(())
+}
+
+fn is_tls(digest: Option<&Digest>) -> bool {
+    digest.is_some_and(|d| d.ssl_digest.is_some())
+}
+
+impl AmbiProxy {
+    async fn finish(&self, session: &mut Session, ctx: &mut Ctx, status: u16, body: &'static str) -> Result<bool> {
+        ctx.status = status;
+        respond_html(session, status, body).await?;
+        Ok(true)
+    }
+}
+
+#[async_trait]
+impl ProxyHttp for AmbiProxy {
+    type CTX = Ctx;
+
+    fn new_ctx(&self) -> Self::CTX {
+        Ctx::default()
+    }
+
+    async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
+        let m = &self.state.metrics;
+        ctx.start = Some(Instant::now());
+        m.requests_total.fetch_add(1, Relaxed);
+        m.active_requests.fetch_add(1, Relaxed);
+        ctx.counted_active = true;
+        ctx.tls = is_tls(session.digest());
+        ctx.client_ip = session.client_addr().and_then(|a| a.as_inet()).map(|a| a.ip());
+
+        let req = session.req_header();
+        // Request smuggling: Pingora's HTTP/1 parser rejects invalid framing
+        // and, for CL+TE, drops CL and disables keep-alive (RFC 9112 6.3).
+        // Additionally refuse duplicate Content-Length outright.
+        if req.headers.get_all(http::header::CONTENT_LENGTH).iter().count() > 1 {
+            return self.finish(session, ctx, 400, pages::page(400)).await;
+        }
+        let host = match request_host(req) {
+            Ok(Some(h)) => h,
+            Ok(None) => {
+                m.no_route_total.fetch_add(1, Relaxed);
+                return self.finish(session, ctx, 404, pages::page(404)).await;
+            }
+            Err(()) => return self.finish(session, ctx, 400, pages::page(400)).await,
+        };
+        let path = req.uri.path().to_string();
+        let table = self.state.table.load();
+        let Some(route) = table.lookup(&host, &path) else {
+            m.no_route_total.fetch_add(1, Relaxed);
+            ctx.host = host;
+            return self.finish(session, ctx, 404, pages::page(404)).await;
+        };
+        ctx.host = host;
+
+        // HTTP -> HTTPS redirect (ACME HTTP-01 challenges stay on HTTP).
+        if !ctx.tls && route.config.redirect_https && !path.starts_with(ACME_CHALLENGE_PREFIX) {
+            let pq = req.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+            let location = format!("https://{}{}", ctx.host, pq);
+            let mut resp = ResponseHeader::build(308, Some(3))?;
+            resp.insert_header("location", location)?;
+            resp.insert_header("content-length", "0")?;
+            resp.insert_header("cache-control", "no-store")?;
+            session.write_response_header(Box::new(resp), true).await?;
+            m.redirects_total.fetch_add(1, Relaxed);
+            ctx.status = 308;
+            return Ok(true);
+        }
+
+        if route.config.maintenance {
+            return self.finish(session, ctx, 503, pages::MAINTENANCE).await;
+        }
+
+        if session.is_upgrade_req() && !route.config.websocket_enabled {
+            return self.finish(session, ctx, 403, pages::page(403)).await;
+        }
+
+        ctx.body_limit = route.config.max_body_bytes.unwrap_or(self.state.cfg.max_body_bytes);
+        let declared = session
+            .req_header()
+            .headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        if declared.is_some_and(|n| n > ctx.body_limit) {
+            m.body_too_large_total.fetch_add(1, Relaxed);
+            return self.finish(session, ctx, 413, pages::page(413)).await;
+        }
+
+        ctx.route = Some(route);
+        Ok(false)
+    }
+
+    async fn request_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        if let Some(b) = body {
+            ctx.body_seen += b.len() as u64;
+            if ctx.body_seen > ctx.body_limit {
+                self.state.metrics.body_too_large_total.fetch_add(1, Relaxed);
+                return Error::e_explain(HTTPStatus(413), "request body exceeds limit");
+            }
+        }
+        Ok(())
+    }
+
+    async fn upstream_peer(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<Box<HttpPeer>> {
+        let route = ctx
+            .route
+            .clone()
+            .ok_or_else(|| Error::explain(HTTPStatus(404), "no route"))?;
+        let health = &self.state.health;
+        let tried = &ctx.tried;
+        let addr = route
+            .select_upstream(|a| health.is_healthy(a) && !tried.contains(a))
+            .ok_or_else(|| {
+                self.state.metrics.no_healthy_upstream_total.fetch_add(1, Relaxed);
+                Error::explain(HTTPStatus(503), "no healthy upstream")
+            })?;
+        ctx.upstream = Some(addr);
+        ctx.tried.push(addr);
+
+        let mut peer = HttpPeer::new(addr, false, String::new());
+        let o = &mut peer.options;
+        o.connection_timeout = Some(Duration::from_millis(self.state.cfg.upstream_connect_timeout_ms));
+        o.total_connection_timeout = Some(Duration::from_millis(self.state.cfg.upstream_connect_timeout_ms * 2));
+        o.idle_timeout = Some(Duration::from_secs(60));
+        o.write_timeout = Some(Duration::from_secs(30));
+        // WebSockets / SSE / streaming can legitimately be idle for long.
+        let streaming = session.is_upgrade_req()
+            || session
+                .req_header()
+                .headers
+                .get(http::header::ACCEPT)
+                .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
+        o.read_timeout = if streaming {
+            None
+        } else {
+            Some(Duration::from_millis(self.state.cfg.upstream_read_timeout_ms))
+        };
+        Ok(Box::new(peer))
+    }
+
+    async fn upstream_request_filter(
+        &self,
+        session: &mut Session,
+        upstream: &mut RequestHeader,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        // Forwarded headers: only keep client-supplied values from trusted proxies.
+        let trusted_peer = ctx.client_ip.is_some_and(|ip| self.state.is_trusted(ip));
+        let prior_xff = if trusted_peer {
+            session
+                .req_header()
+                .headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        for h in ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-forwarded-port", "x-real-ip", "forwarded"] {
+            if !trusted_peer || h == "x-forwarded-host" || h == "x-forwarded-port" {
+                upstream.remove_header(h);
+            }
+        }
+        upstream.remove_header("proxy-authorization");
+        upstream.remove_header("proxy-connection");
+        if let Some(ip) = ctx.client_ip {
+            let xff = match prior_xff {
+                Some(p) if !p.is_empty() => format!("{p}, {ip}"),
+                _ => ip.to_string(),
+            };
+            upstream.insert_header("x-forwarded-for", xff)?;
+            if !trusted_peer {
+                upstream.insert_header("x-real-ip", ip.to_string())?;
+            }
+        }
+        if !trusted_peer {
+            upstream.insert_header("x-forwarded-proto", if ctx.tls { "https" } else { "http" })?;
+        }
+        upstream.insert_header("x-forwarded-host", ctx.host.as_str())?;
+        Ok(())
+    }
+
+    async fn upstream_response_filter(
+        &self,
+        _session: &mut Session,
+        _resp: &mut ResponseHeader,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        if let Some(a) = ctx.upstream {
+            self.state.health.record_success(a);
+        }
+        Ok(())
+    }
+
+    fn fail_to_connect(&self, _session: &mut Session, peer: &HttpPeer, ctx: &mut Self::CTX, mut e: Box<Error>) -> Box<Error> {
+        self.state.metrics.upstream_connect_failures.fetch_add(1, Relaxed);
+        if let Some(addr) = peer._address.as_inet() {
+            self.state.health.record_failure(*addr);
+        }
+        // Connection never established: safe to retry another upstream.
+        let others = ctx.route.as_ref().is_some_and(|r| r.upstreams.len() > ctx.tried.len());
+        if ctx.tried.len() < MAX_TRIES && others {
+            e.set_retry(true);
+        }
+        e
+    }
+
+    async fn fail_to_proxy(&self, session: &mut Session, e: &Error, ctx: &mut Self::CTX) -> FailToProxy {
+        let code = match e.etype() {
+            HTTPStatus(c) => *c,
+            ConnectTimedout | ConnectRefused | ConnectNoRoute | ConnectError => 502,
+            ReadTimedout | WriteTimedout => 504,
+            _ => match e.esource() {
+                ErrorSource::Upstream => 502,
+                ErrorSource::Downstream => match e.etype() {
+                    WriteError | ReadError | ConnectionClosed => 0,
+                    _ => 400,
+                },
+                ErrorSource::Internal | ErrorSource::Unset => 500,
+            },
+        };
+        if code > 0 {
+            ctx.status = code;
+            let _ = respond_html(session, code, pages::page(code)).await;
+        }
+        FailToProxy { error_code: code, can_reuse_downstream: false }
+    }
+
+    async fn logging(&self, session: &mut Session, e: Option<&Error>, ctx: &mut Self::CTX) {
+        let m = &self.state.metrics;
+        if ctx.counted_active {
+            m.active_requests.fetch_sub(1, Relaxed);
+        }
+        let status = session
+            .response_written()
+            .map(|r| r.status.as_u16())
+            .unwrap_or(ctx.status);
+        let elapsed = ctx.start.map(|s| s.elapsed()).unwrap_or_default();
+        m.observe(status, elapsed);
+        let req = session.req_header();
+        tracing::info!(
+            target: "ambideploy::access",
+            client = ?ctx.client_ip,
+            method = %req.method,
+            host = %ctx.host,
+            path = %req.uri.path(),
+            status,
+            upstream = ?ctx.upstream,
+            ms = elapsed.as_millis() as u64,
+            tls = ctx.tls,
+            error = e.map(|e| e.etype().as_str()),
+        );
+    }
+}
+
+/// Build the Pingora server: HTTP listener, background route sync, active
+/// health checks and the admin socket. TLS listener is added by the caller
+/// once certificates are configured.
+pub fn build_server(state: Arc<ProxyState>, sync: Option<sync::SyncConfig>, admin_socket: Option<std::path::PathBuf>) -> Server {
+    use pingora::server::configuration::ServerConf;
+    let conf = ServerConf {
+        threads: state.cfg.threads.max(1),
+        grace_period_seconds: Some(5),
+        graceful_shutdown_timeout_seconds: Some(30),
+        ..ServerConf::default()
+    };
+    let mut server = Server::new_with_opt_and_conf(None, conf);
+    server.bootstrap();
+
+    let mut http = pingora::proxy::http_proxy_service_with_name(
+        &server.configuration,
+        AmbiProxy { state: state.clone() },
+        "ambideploy-proxy",
+    );
+    http.add_tcp(&state.cfg.http_listen.to_string());
+    server.add_service(http);
+
+    let bg = BackgroundTasks { state: state.clone(), sync, admin_socket };
+    server.add_service(pingora::services::background::background_service("ambideploy-proxy-tasks", bg));
+    server
+}
+
+struct BackgroundTasks {
+    state: Arc<ProxyState>,
+    sync: Option<sync::SyncConfig>,
+    admin_socket: Option<std::path::PathBuf>,
+}
+
+#[async_trait]
+impl pingora::services::background::BackgroundService for BackgroundTasks {
+    async fn start(&self, mut shutdown: pingora::server::ShutdownWatch) {
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(health::run_active_checks(
+            self.state.table.clone(),
+            self.state.health.clone(),
+            Duration::from_secs(self.state.cfg.health_check_interval_secs.max(1)),
+        ));
+        if let Some(s) = self.sync.clone() {
+            tasks.spawn(sync::run(s, self.state.clone()));
+        }
+        if let Some(p) = self.admin_socket.clone() {
+            tasks.spawn(admin::serve(p, self.state.clone()));
+        }
+        let _ = shutdown.changed().await;
+        tasks.abort_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cidr() {
+        let n = IpNet::parse("10.0.0.0/8").unwrap();
+        assert!(n.contains("10.1.2.3".parse().unwrap()));
+        assert!(!n.contains("11.0.0.1".parse().unwrap()));
+        assert!(IpNet::parse("1.2.3.4").unwrap().contains("1.2.3.4".parse().unwrap()));
+        assert!(IpNet::parse("fd00::/8").unwrap().contains("fd12::1".parse().unwrap()));
+        assert!(IpNet::parse("10.0.0.0/33").is_none());
+        assert!(IpNet::parse("nope").is_none());
+    }
+
+    #[test]
+    fn host_extraction() {
+        let mut r = RequestHeader::build("GET", b"/", None).unwrap();
+        r.insert_header("host", "App.Example.com:8080").unwrap();
+        assert_eq!(request_host(&r).unwrap().as_deref(), Some("app.example.com"));
+        r.append_header("host", "evil.com").unwrap();
+        assert!(request_host(&r).is_err());
+        let mut r = RequestHeader::build("GET", b"/", None).unwrap();
+        r.set_uri(http::Uri::from_static("http://a.example.com/x"));
+        assert_eq!(request_host(&r).unwrap().as_deref(), Some("a.example.com"));
+        r.insert_header("host", "b.example.com").unwrap();
+        assert!(request_host(&r).is_err(), "absolute-form authority must match Host");
+    }
+}

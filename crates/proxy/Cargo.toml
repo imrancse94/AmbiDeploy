@@ -5,3 +5,18 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ambideploy-core = { workspace = true, features = ["ipc"] }
+pingora.workspace = true
+async-trait.workspace = true
+arc-swap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde_json.workspace = true
+bytes = "1"
+http = "1"
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { workspace = true, features = ["server"] }
+http-body-util.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true }

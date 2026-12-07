@@ -10,3 +10,14 @@ thiserror.workspace = true
 idna.workspace = true
 arc-swap.workspace = true
 toml.workspace = true
+tokio = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+bytes = { version = "1", optional = true }
+
+[features]
+ipc = ["dep:tokio", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:bytes"]
+
+[dev-dependencies]
+tokio = { workspace = true }

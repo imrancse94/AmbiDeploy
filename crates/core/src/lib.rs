@@ -10,3 +10,5 @@ pub mod routing;
 pub use error::CoreError;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(feature = "ipc")]
+pub mod ipc;

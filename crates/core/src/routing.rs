@@ -327,6 +327,11 @@ impl RoutingTable {
         self.route_count == 0
     }
 
+    /// Iterate over every active route (unordered).
+    pub fn all_routes(&self) -> impl Iterator<Item = &Arc<CompiledRoute>> {
+        self.exact.values().chain(self.wildcard.values()).flatten()
+    }
+
     /// Resolve a normalized host + request path. Exact hosts win over
     /// wildcards; a wildcard only covers exactly one extra label.
     pub fn lookup(&self, host: &str, path: &str) -> Option<Arc<CompiledRoute>> {
