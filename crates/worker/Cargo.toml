@@ -5,3 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ambideploy-core = { workspace = true, features = ["ipc"] }
+bollard.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures-util.workspace = true
+subtle.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true }
