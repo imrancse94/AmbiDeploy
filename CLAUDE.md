@@ -1384,3 +1384,20 @@ Do not generate fake implementations, placeholder APIs, or mock production stati
 Do not expose incomplete or insecure functionality.
 
 The final deliverable must be a functional, secure, tested, installable, Rust-based PaaS with its own native Pingora reverse proxy engine.
+## 36. Implementation status and working notes
+
+Detailed status, pending work and measured benchmarks: [PROGRESS.md](PROGRESS.md). Design: [ARCHITECTURE.md](ARCHITECTURE.md).
+
+Done (verified): foundation, privileged worker for image apps, Pingora HTTP proxy, control plane API and auth, SSR dashboard, image deployment engine with zero-downtime switch and rollback, native installer, Compose install, CI and release workflows.
+Next: Phase 4 (HTTPS listener, dynamic SNI via rustls `ResolvesServerCert`, instant-acme HTTP-01/DNS-01, renewal); then Git/Dockerfile/Compose deployment sources and webhooks.
+
+Working notes:
+
+- Toolchain is pinned in `rust-toolchain.toml` (1.100.1). On this Mac, cargo lives in `~/.cargo/bin` (not on PATH by default); `cmake` is required.
+- Key pins: pingora =0.9.1 (`rustls`, `proxy`, `lb`), leptos =0.8.23 (`ssr`), axum 0.8, sqlx 0.9 (sqlite), bollard 0.22 (`query_parameters` builders), sysinfo 0.40 (APIs return `Result`).
+- Single binary `ambideploy` (crate `crates/cli`, package name `ambideploy`): `cargo build --release --bin ambideploy`.
+- Local stack: `cargo run --bin ambideploy -- dev` (dashboard :8000, proxy :8080, data in `./dev-data`).
+- Docker tests: `AMBIDEPLOY_DOCKER_TESTS=1 cargo test --workspace`. They create only `io.ambideploy.managed=true` resources and clean up.
+- Disposable Linux install test: `orb create ubuntu:noble <name>`, copy the Linux binary out of the Docker image, run `sudo ./ambideploy install --install-docker` in the VM, then `orb delete <name>`.
+- Release URLs use `github.com/ambideploy/ambideploy` (the `repository` field in `Cargo.toml`). Change them together if the repository moves.
+- Never claim HTTPS, ACME, Git builds, backups or multi-server support until they are implemented and tested.

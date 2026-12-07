@@ -1,0 +1,13 @@
+Package: ambideploy
+Version: @VERSION@
+Architecture: @ARCH@
+Maintainer: AmbiDeploy maintainers <maintainers@ambideploy.invalid>
+Section: admin
+Priority: optional
+Homepage: https://github.com/ambideploy/ambideploy
+Recommends: docker-ce | docker.io
+Description: Self-hosted PaaS with a native Pingora reverse proxy
+ AmbiDeploy deploys Docker applications behind its own Rust reverse proxy
+ (Cloudflare Pingora) with zero-downtime traffic switching. This package
+ ships the single ambideploy binary; run `sudo ambideploy install` to set up
+ the services.

@@ -1,0 +1,196 @@
+# Installing AmbiDeploy
+
+Two supported ways to install:
+
+1. **Native (recommended):** one binary and three systemd services.
+2. **Docker Compose:** the same three services as containers.
+
+Both run the built-in Pingora proxy on ports 80/443 and bind the dashboard to
+`127.0.0.1:8000`.
+
+## Requirements
+
+| | |
+|---|---|
+| OS | Ubuntu 22.04, Ubuntu 24.04 or Debian 12 (native install needs systemd) |
+| CPU | amd64 or arm64 |
+| Memory | 1 GiB minimum (checked by the installer); 2 GiB or more recommended |
+| Disk | 5 GiB free on `/` minimum (checked by the installer) |
+| Ports | 80 and 443 free for the proxy; 8000 free on localhost |
+| Docker | Docker Engine with Compose v2. The installer can install it (`--install-docker`) |
+
+No Rust toolchain or compiler is needed on the server.
+
+## Native installation
+
+### One command
+
+```bash
+cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/ambideploy/ambideploy/releases/download/v0.1.0; curl -fsSLO $U/ambideploy-linux-$A.tar.gz -fsSLO $U/checksums.sha256 && sha256sum --ignore-missing -c checksums.sha256 && tar xzf ambideploy-linux-$A.tar.gz && sudo ./ambideploy install --install-docker
+```
+
+Step by step, the same thing:
+
+```bash
+cd "$(mktemp -d)"
+A=$(dpkg --print-architecture)          # amd64 or arm64
+U=https://github.com/ambideploy/ambideploy/releases/download/v0.1.0
+curl -fsSLO "$U/ambideploy-linux-$A.tar.gz"
+curl -fsSLO "$U/checksums.sha256"
+sha256sum --ignore-missing -c checksums.sha256
+tar xzf "ambideploy-linux-$A.tar.gz"
+sudo ./ambideploy install --install-docker
+```
+
+Optionally verify the signed release manifest first (requires
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/)):
+
+```bash
+curl -fsSLO "$U/release-manifest.json" -fsSLO "$U/release-manifest.sig" -fsSLO "$U/release-manifest.pem"
+cosign verify-blob release-manifest.json \
+  --signature release-manifest.sig --certificate release-manifest.pem \
+  --certificate-identity-regexp '^https://github.com/ambideploy/ambideploy/.github/workflows/release.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+grep "ambideploy-linux-$A.tar.gz" release-manifest.json    # compare with checksums.sha256
+```
+
+A `.deb` is also published (`ambideploy-linux-<arch>.deb`). It installs only
+the binary to `/usr/bin/ambideploy`; run `sudo ambideploy install --install-docker`
+afterwards.
+
+### What the installer does
+
+`ambideploy install` is written in Rust and is idempotent: running it again
+keeps existing secrets, configuration and data, and restarts the services so
+that a new binary takes effect.
+
+1. Detects the distribution and CPU architecture, and checks root, systemd, memory and disk.
+2. Detects Docker Engine, Compose v2 and BuildKit. With `--install-docker` it
+   installs the missing ones from `download.docker.com`; without the flag it stops and explains.
+3. Checks that ports 80, 443 and 8000 are free. **It never stops or reconfigures
+   an existing web server.** If a port is taken, it stops and tells you what to do.
+4. Creates `/opt/ambideploy/{data,secrets,certs,backups,logs,proxy,bin,config}`.
+5. Creates the system users `ambideploy` (control plane), `ambideploy-worker`
+   (the only one in the `docker` group) and `ambideploy-proxy`, plus the group
+   `ambideploy-ipc` for the local sockets.
+6. Generates the AES-256-GCM master key and the two IPC tokens (mode 0600/0640).
+   Existing files are never overwritten.
+7. Copies itself to `/opt/ambideploy/bin/ambideploy`, links `/usr/local/bin/ambideploy`
+   and writes `/opt/ambideploy/config/ambideploy.toml` if none exists.
+8. Writes hardened systemd units (`ambideploy-worker`, `ambideploy-core`,
+   `ambideploy-proxy`) and a tmpfiles rule for `/run/ambideploy`.
+9. Starts the services, waits for the health checks and prints a one-time
+   administrator setup link (valid 60 minutes).
+
+### Options
+
+| Option | Effect |
+|---|---|
+| `--install-docker` | Install Docker Engine, Compose and Buildx from Docker's official apt repository if missing |
+| `--port 8000` | Dashboard port (always bound to 127.0.0.1) |
+| `--http-port 80` / `--https-port 443` | Proxy ports |
+| `--domain deploy.example.com` | Public dashboard domain recorded in the config |
+| `--external-proxy` | Do not run the built-in proxy |
+| `--dry-run` | Print every action without changing anything |
+| `--non-interactive` | Never prompt |
+| `--base-dir /opt/ambideploy` | Installation directory |
+
+### First login
+
+Open the setup link printed at the end of the installation through an SSH tunnel:
+
+```bash
+ssh -L 8000:127.0.0.1:8000 you@your-server
+# then open the printed http://127.0.0.1:8000/setup?token=... link locally
+```
+
+If the link expired, create a new one (works only while no account exists):
+
+```bash
+sudo ambideploy setup-token
+```
+
+### Operating
+
+```bash
+sudo ambideploy status        # services + checks
+sudo ambideploy doctor        # environment diagnostics
+sudo ambideploy logs [core|worker|proxy]
+sudo ambideploy restart       # application containers keep running
+```
+
+Configuration: `/opt/ambideploy/config/ambideploy.toml`. Unknown keys are
+rejected. Restart the services after editing.
+
+### Upgrading
+
+Download the new release as above and run `sudo ./ambideploy install` again.
+Secrets, configuration, the database and application containers are kept. Back
+up `/opt/ambideploy/data` and `/opt/ambideploy/secrets` first: an automated
+`ambideploy update` with pre-update backup and rollback is not implemented yet.
+
+### Removing AmbiDeploy
+
+An `ambideploy uninstall` command is not implemented yet. To remove the
+services while **keeping** data, secrets and application containers:
+
+```bash
+sudo systemctl disable --now ambideploy-proxy ambideploy-core ambideploy-worker
+sudo rm /etc/systemd/system/ambideploy-{proxy,core,worker}.service /etc/tmpfiles.d/ambideploy.conf
+sudo systemctl daemon-reload
+sudo rm /usr/local/bin/ambideploy
+```
+
+Application containers carry the label `io.ambideploy.managed=true` and keep
+running. List them with `docker ps --filter label=io.ambideploy.managed=true`.
+`/opt/ambideploy` still holds the database, master key and backups. Delete it
+only if you no longer need them.
+
+## Docker Compose installation
+
+Requires Docker Engine with Compose v2.23 or newer on a Linux host.
+
+```bash
+mkdir ambideploy && cd ambideploy
+curl -fsSLO https://raw.githubusercontent.com/ambideploy/ambideploy/v0.1.0/compose.yml
+docker compose up -d
+docker compose exec core ambideploy setup-token
+```
+
+Services:
+
+| Service | Runs as | Network | Has |
+|---|---|---|---|
+| `init` | root, one-shot | none | Creates secrets and gives each service only its own |
+| `worker` | uid 0, no capabilities | none | **The Docker socket** (the only service with it) |
+| `core` | uid 10001 | host, bound to 127.0.0.1:8000 | Database, master key |
+| `proxy` | uid 10001 | `ambideploy-ingress` bridge, ports 80/443 | Only the proxy token |
+
+The worker connects the `ambideploy-proxy` container to each application's
+private project network. It does this when the network is created, at startup,
+and whenever the proxy container restarts. Applications are never published on
+host ports.
+
+Pin the image with `AMBIDEPLOY_IMAGE=ghcr.io/ambideploy/ambideploy:v0.1.0` (the
+default in `compose.yml`) or with a digest. No mutable `latest` tag is published.
+Other variables: `AMBIDEPLOY_HTTP_PORT`, `AMBIDEPLOY_HTTPS_PORT`.
+
+Data lives in named volumes (`ambideploy_core-data`, `ambideploy_core-secrets`, …).
+`docker compose down` keeps them. **`docker compose down -v` deletes the
+database and the master key.**
+
+Developing with Compose (builds from the checkout, proxy on 127.0.0.1:8080):
+
+```bash
+docker compose -f compose.yml -f compose.dev.yml up -d --build
+```
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| Installer stops at the port check | Another service uses 80/443/8000. Stop it yourself or use `--http-port`, `--https-port`, `--port` |
+| `ambideploy doctor` reports socket groups | Run `sudo ambideploy install` again, then `sudo ambideploy restart` |
+| Domain returns 404 | Domain not attached to an application, or the deployment did not succeed (`ambideploy proxy routes`) |
+| Domain returns 503 | Every upstream failed its health check (`ambideploy proxy status`) |
+| Deployment fails at `HEALTH_CHECK` | Wrong internal port or health-check path. See `ambideploy app logs <deployment-id>` |

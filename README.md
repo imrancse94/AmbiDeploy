@@ -1,0 +1,94 @@
+# AmbiDeploy
+
+A self-hosted platform for deploying Docker applications, written entirely in
+Rust, with its own reverse proxy built on [Cloudflare Pingora](https://github.com/cloudflare/pingora).
+
+- One static `ambideploy` binary: installer, CLI, control plane, Docker worker and proxy.
+- No Traefik, Nginx, Caddy, Redis or PostgreSQL. State lives in SQLite.
+- Zero-downtime redeploys: new containers must pass health checks before the
+  proxy's routing table is switched atomically; old containers are drained.
+- Small footprint: about 32 MB RSS for all three services when idle (measured; see
+  [PROGRESS.md](PROGRESS.md#benchmarks)).
+
+> **Status: early (v0.1.0).** The deployment path for Docker images, HTTP
+> routing, authentication and the dashboard work and are tested. HTTPS / ACME,
+> Git builds, Compose apps, database provisioning, backups and multi-server
+> support are **not implemented yet**. [PROGRESS.md](PROGRESS.md) lists exactly
+> what is done and what is pending.
+
+## Install on a VPS (one command)
+
+On Ubuntu 22.04/24.04 or Debian 12 (amd64 or arm64), as a user with sudo:
+
+```bash
+cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/ambideploy/ambideploy/releases/download/v0.1.0; curl -fsSLO $U/ambideploy-linux-$A.tar.gz -fsSLO $U/checksums.sha256 && sha256sum --ignore-missing -c checksums.sha256 && tar xzf ambideploy-linux-$A.tar.gz && sudo ./ambideploy install --install-docker
+```
+
+This downloads the binary, verifies its checksum and runs the Rust installer,
+which installs Docker Engine from Docker's official repository if missing,
+creates system users and systemd services, starts everything and prints a
+one-time link for creating the administrator account. Details, options and the
+Docker Compose alternative: [INSTALL.md](INSTALL.md).
+
+The dashboard listens on `127.0.0.1:8000` only. Reach it through an SSH tunnel:
+
+```bash
+ssh -L 8000:127.0.0.1:8000 you@your-server
+```
+
+## Deploy an application
+
+In the dashboard: **Projects → New project**, then **Applications → New
+application** (image, internal port, replicas, limits), add a domain and press
+**Deploy**. Point the domain's DNS `A`/`AAAA` record at the server.
+
+Or with the CLI and an API token. Tokens are created through the API with a
+logged-in session (a dashboard page for them is pending):
+
+```bash
+# log in, then create a token (the CSRF token comes from the login response)
+curl -c jar -H 'content-type: application/json' \
+  -d '{"username":"admin","password":"..."}' http://127.0.0.1:8000/api/v1/auth/login
+curl -b jar -H 'x-csrf-token: <csrf_token>' -H 'content-type: application/json' \
+  -d '{"name":"cli"}' http://127.0.0.1:8000/api/v1/tokens
+
+export AMBIDEPLOY_TOKEN=ambi_...
+ambideploy app list
+ambideploy app deploy <app-id>
+ambideploy app deployments <app-id>
+ambideploy app logs <deployment-id>
+ambideploy app rollback <deployment-id>
+ambideploy proxy status
+```
+
+## Develop locally
+
+Requirements: Rust (the pinned toolchain in `rust-toolchain.toml` installs
+automatically), `cmake`, and Docker (Docker Desktop, OrbStack or Colima on macOS).
+
+```bash
+cargo run --bin ambideploy -- dev            # worker + core + proxy, data in ./dev-data
+# dashboard http://127.0.0.1:8000  (setup link is printed), proxy http://127.0.0.1:8080
+cargo run --bin ambideploy -- dev --host-loopback   # if container IPs are not reachable from the host
+```
+
+Checks run by CI:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+AMBIDEPLOY_DOCKER_TESTS=1 cargo test --workspace   # Docker tests create only labelled, disposable resources
+cargo audit
+cargo deny check
+```
+
+## Documentation
+
+- [INSTALL.md](INSTALL.md): native and Docker Compose installation, upgrading, removal
+- [ARCHITECTURE.md](ARCHITECTURE.md): components, security boundaries, routing and deployment design
+- [SECURITY.md](SECURITY.md): threat model, hardening and how to report vulnerabilities
+- [PROGRESS.md](PROGRESS.md): implemented features, pending work and measured benchmarks
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

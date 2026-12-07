@@ -1,0 +1,23 @@
+# Release image: packages the binaries built natively by the release
+# workflow (dist/ambideploy-linux-<arch>/ambideploy), so the multi-arch
+# image build does not compile Rust under emulation.
+FROM debian:bookworm-slim
+ARG TARGETARCH
+ARG VERSION
+LABEL org.opencontainers.image.title="AmbiDeploy" \
+      org.opencontainers.image.description="Self-hosted PaaS with a native Pingora reverse proxy" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.source="https://github.com/ambideploy/ambideploy"
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --system --gid 10001 ambideploy \
+ && useradd --system --uid 10001 --gid 10001 --home-dir /opt/ambideploy --shell /usr/sbin/nologin ambideploy \
+ && mkdir -p /opt/ambideploy/data /opt/ambideploy/secrets /opt/ambideploy/certs \
+             /opt/ambideploy/backups /opt/ambideploy/proxy /opt/ambideploy/config /run/ambideploy \
+ && chown -R 10001:10001 /opt/ambideploy /run/ambideploy
+COPY --chmod=0755 dist/ambideploy-linux-${TARGETARCH}/ambideploy /usr/local/bin/ambideploy
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/ambideploy"]
+CMD ["serve", "core"]

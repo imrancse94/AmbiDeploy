@@ -323,6 +323,13 @@ pub async fn add_domain(
         .get_application(app_id)
         .await?
         .ok_or(ApiError::NotFound)?;
+    if input.redirect_https {
+        // The HTTPS listener and certificate manager are not available yet;
+        // redirecting would send visitors to a port nobody serves.
+        return Err(ApiError::BadRequest(
+            "redirect_https requires HTTPS, which is not available in this version".into(),
+        ));
+    }
     let pattern = HostPattern::parse(&input.domain)?;
     let path = normalize_path_prefix(&input.path_prefix)?;
     let d = state

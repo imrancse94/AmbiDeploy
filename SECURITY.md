@@ -1,0 +1,148 @@
+# Security
+
+## Reporting a vulnerability
+
+Please report vulnerabilities privately through GitHub Security Advisories
+("Report a vulnerability" on the repository's Security tab). Do not open
+public issues for vulnerabilities. Include the version, the configuration
+involved and steps to reproduce. Expect an acknowledgement within 7 days.
+
+## Supported versions
+
+AmbiDeploy is pre-1.0. Only the latest release receives security fixes.
+
+## Threat model
+
+AmbiDeploy runs applications on a server you control. It assumes:
+
+- The server, its root account and Docker Engine are trusted.
+- **Access to the Docker socket is equivalent to root on the host.** Only the
+  worker process holds it.
+- Users of the dashboard are trusted to deploy code. An administrator, or
+  anyone with an admin API token, can run any image, so treat those accounts
+  like server root.
+- Containers are **not** a strong isolation boundary. Do not run mutually
+  hostile tenants' workloads on one server.
+
+AmbiDeploy defends against:
+
+- Internet clients attacking the proxy:
+  - host header abuse and open-proxy attempts
+  - forged `X-Forwarded-*` headers
+  - request smuggling
+  - oversized bodies
+- Web attacks on the dashboard:
+  - CSRF and cross-origin requests
+  - session theft through XSS
+  - clickjacking
+  - credential stuffing
+- Compromise of the public proxy. A proxy compromise must not give access to
+  Docker, the database or the encryption key.
+- Application containers reaching the control plane.
+- Secrets leaking through logs, API responses or the database file.
+
+## Controls (implemented)
+
+**Process separation**
+- Three processes run under three users (native) or in three containers
+  (Compose). Only the worker can reach Docker.
+- The worker's API is narrow and typed:
+  - image references, names, environment keys and values, ports and limits
+    are validated before reaching Docker
+  - subprocesses take argument arrays, never shell strings
+  - it acts only on resources labelled `io.ambideploy.managed=true`
+- Containers run with `no-new-privileges`, a PID limit and bounded logs.
+  Privileged mode, host mounts, host network and devices are never set.
+- IPC uses Unix sockets with mode 0660, owned by the `ambideploy-ipc` group,
+  plus per-channel bearer tokens compared in constant time.
+- The systemd units are hardened:
+  - `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`,
+    minimal `ReadWritePaths`
+  - the proxy holds only `CAP_NET_BIND_SERVICE`
+
+**Authentication and sessions**
+- First administrator: created with a one-time setup token. The token is
+  random, stored hashed, expires after 60 minutes and is consumed in the same
+  transaction that creates the account.
+- Passwords: Argon2id (19 MiB, t=2), minimum length 12. Unknown users are
+  verified against a dummy hash, so response timing doesn't reveal which
+  usernames exist.
+- Login rate limits: 5 failures per username and 20 per IP in 15 minutes.
+- Sessions:
+  - a random 256-bit cookie, stored as SHA-256
+  - cookie flags `HttpOnly`, `SameSite=Strict`, `Path=/`, plus `Secure` when
+    served over HTTPS
+  - absolute expiry (`session_hours`, default 12)
+  - revoked on logout
+- CSRF: every state-changing request with a cookie session needs the
+  per-session CSRF token (header or form field). An `Origin`/`Referer` check
+  also rejects cross-site requests.
+- API tokens (`ambi_…`) are stored as SHA-256 and shown once. They work only
+  on `/api/v1`, not for dashboard sessions.
+- Roles: `owner`, `admin`, `developer`, `viewer`. Developers can deploy and
+  change applications; viewers are read-only. The audit log is admin-only.
+
+**Web hardening**
+- Headers: CSP `default-src 'self'` with no inline scripts,
+  `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: same-origin`.
+- Leptos escapes all rendered values (covered by an XSS regression test).
+- The dashboard binds to `127.0.0.1` by default.
+
+**Secrets**
+- Environment variables are encrypted with AES-256-GCM. The additional
+  authenticated data binds each ciphertext to its application and key.
+- The 32-byte master key is a separate 0600 file and is never stored in the
+  database. The key loader refuses files that the group or others can read.
+- Secret values are redacted from deployment logs and never returned by the API.
+- Secret files are written atomically, and existing secrets are never
+  overwritten.
+
+**Proxy**
+- Routing only to upstreams the worker reported:
+  - IP literals only
+  - link-local, unspecified, multicast and IPv4-mapped addresses rejected
+- Unknown hosts get 404 and are never forwarded (no open proxy).
+- Hosts are normalized: lowercase, IDNA, trailing dot removed, port validated.
+- `Forwarded` and `X-Forwarded-*` headers are trusted only from the configured
+  `trusted_proxies` CIDRs.
+- Hop-by-hop headers are removed. Body size, connect and read timeouts are
+  enforced.
+- When a request has both Content-Length and Transfer-Encoding, Pingora drops
+  Content-Length and closes the connection. Regression tests cover this.
+- Route updates are validated before activation, and the last known good
+  table keeps serving if an update is invalid.
+
+**Supply chain**
+- `Cargo.lock` is committed and the toolchain is pinned.
+- CI runs `cargo audit` and `cargo deny check`: advisories, licenses, banned
+  crates (OpenSSL), and crates.io as the only allowed source.
+- Releases publish SHA-256 checksums, a release manifest signed with Sigstore
+  (keyless, bound to the release workflow), an SPDX SBOM, and container images
+  signed with cosign with provenance attached. No mutable `latest` tag is
+  published.
+
+## Known limitations
+
+- **No HTTPS yet.** The proxy serves HTTP only. ACME, certificates and
+  HTTP-to-HTTPS redirects are not implemented, and the API refuses
+  `redirect_https` until they are. Don't send credentials to applications over
+  plain HTTP on untrusted networks.
+- **No two-factor authentication** yet.
+- **Project-level permissions** are not enforced yet; roles apply globally.
+- **Not implemented yet:**
+  - rate limiting and connection limits in the proxy
+  - custom error pages
+  - IP allow and deny lists
+- **Dependency advisories.** `cargo audit` reports no vulnerabilities. It
+  reports five *unmaintained* crates, all pulled in by Pingora or Leptos:
+
+  | Crate | Advisory | Pulled in by |
+  |---|---|---|
+  | `rustls-pemfile` | RUSTSEC-2025-0134 | pingora |
+  | `unsafe-libyaml` | RUSTSEC-2024-0449 | pingora, via `serde_yaml` |
+  | `derivative` | RUSTSEC-2024-0388 | pingora |
+  | `paste` | RUSTSEC-2024-0436 | leptos |
+  | `chrono` | RUSTSEC-2026-0543 | pingora |
+
+  They are tracked for replacement as upstream releases allow.

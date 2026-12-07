@@ -14,7 +14,7 @@
 
 name: ambideploy
 
-x-image: &image ${AMBIDEPLOY_IMAGE:-ghcr.io/ambideploy/ambideploy:0.1.0}
+x-image: &image ${AMBIDEPLOY_IMAGE:-ghcr.io/ambideploy/ambideploy:v0.1.0}
 
 x-hardening: &hardening
   read_only: true

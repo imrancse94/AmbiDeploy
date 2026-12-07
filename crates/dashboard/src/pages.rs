@@ -541,7 +541,6 @@ pub fn app_detail(ctx: &PageCtx, vm: AppDetailVm) -> String {
                 <input type="hidden" name="_csrf" value=c/>
                 <div class="field"><label>"Domain"</label><input name="domain" required placeholder="app.example.com"/></div>
                 <div class="field"><label>"Path prefix"</label><input name="path_prefix" value="/"/></div>
-                <div class="field" style="max-width:150px"><label>"Redirect to HTTPS"</label><select name="redirect_https"><option value="0">"no"</option><option value="1">"yes"</option></select></div>
                 <button class="btn" type="submit">"Add domain"</button>
             </form>
         }
