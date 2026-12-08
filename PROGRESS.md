@@ -491,3 +491,10 @@ host with the printed password, and a second run keeping the account.
 Release `v0.1.0` is published; the README's download command was then run on
 a fresh arm64 VM (checksum verified, install, HTTPS login). **Not verified:**
 AMD64 install, `--domain`, and `ambideploy update` from this release.
+
+Release `v0.2.0` (2026-12-08): on a fresh arm64 Ubuntu 24.04 VM, `v0.1.0` was
+installed from GitHub, then `update --version v0.2.0`, `rollback` and `update`
+again all succeeded with the three services active. This is the first update
+test against published releases. AMD64 and updating an installation with
+applications running were not tested.
+
