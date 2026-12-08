@@ -290,7 +290,7 @@ Last updated: 2026-12-07 (update, rollback, uninstall), version 0.1.0 (unrelease
 - Multi-server agent: mTLS, enrollment, remote Docker.
 - `update` against a real GitHub release; socket-handover proxy upgrade;
   Docker Compose update automation.
-- Project-level permissions, teams, user management.
+- Project-level permissions and teams.
 - OpenAPI document; WebSocket endpoints for live logs, terminal and metrics.
 - Monitoring history and alerts, Docker stats and event-driven container
   reconciliation (for example, container IP changes).
@@ -303,7 +303,7 @@ Last updated: 2026-12-07 (update, rollback, uninstall), version 0.1.0 (unrelease
 ## Tests
 
 `AMBIDEPLOY_DOCKER_TESTS=1 AMBIDEPLOY_NETWORK_TESTS=1 cargo test --workspace`
-passes all 165 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
+passes all 167 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
 `cargo deny check` also pass (2026-12-08). With `AMBIDEPLOY_DB_TEST_ENGINES=all`,
 the database test covers all six engines (last run for Phase 8).
 
@@ -319,6 +319,7 @@ the database test covers all six engines (last run for Phase 8).
 | acme (directories; Cloudflare client against a local mock API) | 3 |
 | api two-factor (enrollment, sign-in, replay, recovery codes, rate limit) | 2 |
 | api tokens (scope, revocation, no token-minted tokens, dashboard) | 2 |
+| api users (who manages whom, disable, password reset and change) | 2 |
 | database | 8 |
 | security (certificate parsing, backup file format, TOTP) | 15 |
 | dashboard | 3 |

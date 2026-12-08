@@ -176,7 +176,19 @@ pub fn account(ctx: &PageCtx, vm: TwoFactorVm, tokens: Vec<TokenRow>) -> String 
         }
         .into_any(),
     };
-    layout(ctx, "Account", view! { {body} {tokens} })
+    let csrf = ctx.csrf.clone();
+    let password = view! {
+        <div class="card">
+            <h2>"Change password"</h2>
+            <form method="post" action="/account/password">
+                <input type="hidden" name="_csrf" value=csrf/>
+                <div class="field"><label>"Current password"</label><input name="current" type="password" autocomplete="current-password" required/></div>
+                <div class="field"><label>"New password (at least 12 characters)"</label><input name="new" type="password" autocomplete="new-password" minlength="12" required/></div>
+                <button class="btn" type="submit">"Change password"</button>
+            </form>
+        </div>
+    };
+    layout(ctx, "Account", view! { {body} {password} {tokens} })
 }
 
 pub fn recovery_codes(ctx: &PageCtx, codes: Vec<String>) -> String {

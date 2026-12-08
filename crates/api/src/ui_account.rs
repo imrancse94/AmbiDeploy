@@ -16,6 +16,7 @@ use crate::state::AppState;
 use crate::tokens;
 use crate::two_factor;
 use crate::ui::{CsrfOnly, ctx, done, page, redirect_with};
+use crate::users;
 
 const ACCOUNT: &str = "/account";
 
@@ -126,6 +127,28 @@ async fn start(State(st): State<AppState>, UiUser(u): UiUser, Form(f): Form<Conf
     done(ACCOUNT, res)
 }
 
+#[derive(Deserialize)]
+struct NewPassword {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    current: String,
+    new: String,
+}
+
+async fn password(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    Form(f): Form<NewPassword>,
+) -> Response {
+    let res = async {
+        u.check_csrf(&f.csrf)?;
+        users::change_own_password(&st, &u, &f.current, &f.new).await?;
+        Ok("Password changed; other sessions are signed out.".to_string())
+    }
+    .await;
+    done(ACCOUNT, res)
+}
+
 async fn cancel(
     State(st): State<AppState>,
     UiUser(u): UiUser,
@@ -195,6 +218,7 @@ async fn disable(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(ACCOUNT, get(show))
+        .route("/account/password", post(password))
         .route("/account/tokens", post(create_token))
         .route("/account/tokens/{id}/revoke", post(revoke_token))
         .route("/account/2fa/start", post(start))

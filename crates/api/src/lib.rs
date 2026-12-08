@@ -20,6 +20,8 @@ pub mod ui;
 pub mod ui_account;
 pub mod ui_data;
 pub mod ui_routing;
+pub mod ui_users;
+pub mod users;
 pub mod webhook;
 pub mod worker_client;
 
@@ -79,6 +81,7 @@ pub fn router(state: AppState) -> Router {
         .merge(ui_account::router())
         .merge(ui_data::router())
         .merge(ui_routing::router())
+        .merge(ui_users::router())
         .nest("/api/v1", api_v1::router())
         .layer(middleware::from_fn(origin_guard))
         .layer(middleware::from_fn(security_headers))

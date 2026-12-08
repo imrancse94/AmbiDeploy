@@ -112,6 +112,12 @@ If the link expired, create a new one (works only while no account exists):
 sudo ambideploy setup-token
 ```
 
+### Users
+
+Add accounts under **Users** in the dashboard. Roles apply to every project:
+developers can change and deploy applications, viewers can only read, and
+administrators also manage users, credentials and settings.
+
 ### Two-factor authentication
 
 Turn it on under **Account** in the dashboard: scan the QR code with an

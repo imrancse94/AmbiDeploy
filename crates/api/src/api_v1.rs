@@ -14,6 +14,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::service::{self, AppInput, DomainInput, DomainUpdate, EnvInput, ProjectInput};
 use crate::state::AppState;
 use crate::tokens;
+use crate::users;
 
 fn ok<T: Serialize>(v: T) -> Json<Value> {
     Json(json!({ "data": v }))
@@ -126,6 +127,60 @@ async fn revoke_token(
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     tokens::revoke(&st, &u, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct UserInput {
+    username: String,
+    password: String,
+    role: String,
+}
+
+#[derive(Deserialize)]
+struct UserUpdate {
+    role: Option<String>,
+    disabled: Option<bool>,
+    password: Option<String>,
+    /// Turn the user's two-factor authentication off.
+    #[serde(default)]
+    reset_two_factor: bool,
+}
+
+async fn list_users(State(st): State<AppState>, ApiUser(u): ApiUser) -> ApiResult<Json<Value>> {
+    Ok(ok(users::list(&st, &u).await?))
+}
+
+async fn create_user(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Json(i): Json<UserInput>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(users::create(
+        &st,
+        &u,
+        &i.username,
+        &i.password,
+        &i.role,
+    )
+    .await?))
+}
+
+async fn update_user(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+    Json(i): Json<UserUpdate>,
+) -> ApiResult<StatusCode> {
+    if i.role.is_some() || i.disabled.is_some() {
+        users::update(&st, &u, &id, i.role.as_deref(), i.disabled).await?;
+    }
+    if let Some(p) = &i.password {
+        users::reset_password(&st, &u, &id, p).await?;
+    }
+    if i.reset_two_factor {
+        users::reset_two_factor(&st, &u, &id).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -864,6 +919,8 @@ pub fn router() -> Router<AppState> {
         .route("/auth/me", get(me))
         .route("/tokens", get(list_tokens).post(create_token))
         .route("/tokens/{id}", delete(revoke_token))
+        .route("/users", get(list_users).post(create_user))
+        .route("/users/{id}", axum::routing::patch(update_user))
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/{id}", delete(delete_project))
         .route("/applications", get(list_apps).post(create_app))

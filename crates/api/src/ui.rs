@@ -261,16 +261,8 @@ async fn setup_submit(
             .collect::<String>()
     );
     let username = f.username.trim().to_string();
-    if !(3..=32).contains(&username.len())
-        || !username
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-    {
-        return redirect_with(
-            &back,
-            false,
-            "Username must be 3-32 characters: letters, digits, '_', '.', '-'.",
-        );
+    if let Err(e) = crate::users::check_username(&username) {
+        return redirect_with(&back, false, &e.to_string());
     }
     if f.password != f.password_confirm {
         return redirect_with(&back, false, "Passwords do not match.");

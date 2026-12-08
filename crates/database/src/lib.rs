@@ -15,6 +15,7 @@ pub mod models;
 pub mod repo;
 mod tokens;
 mod two_factor;
+mod users;
 pub use tokens::ApiTokenInfo;
 
 pub use models::*;

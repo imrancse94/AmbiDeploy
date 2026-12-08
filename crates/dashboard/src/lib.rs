@@ -9,6 +9,7 @@ pub mod account;
 pub mod data;
 pub mod pages;
 pub mod routing;
+pub mod users;
 
 use leptos::prelude::*;
 
@@ -43,6 +44,7 @@ const NAV: &[(&str, &str, &str)] = &[
     ("backups", "/backups", "Backups"),
     ("registries", "/registries", "Registries"),
     ("audit", "/audit", "Audit Log"),
+    ("users", "/users", "Users"),
     ("account", "/account", "Account"),
 ];
 
@@ -50,6 +52,7 @@ const NAV: &[(&str, &str, &str)] = &[
 pub fn layout(ctx: &PageCtx, title: &str, body: impl IntoView + 'static) -> String {
     let nav = NAV
         .iter()
+        .filter(|(key, ..)| *key != "users" || matches!(ctx.role.as_str(), "owner" | "admin"))
         .map(|(key, href, label)| {
             let active = *key == ctx.nav;
             view! { <a href=*href class=if active { "nav-item active" } else { "nav-item" }>{*label}</a> }

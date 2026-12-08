@@ -90,6 +90,12 @@ AmbiDeploy defends against:
   on `/api/v1`, not for dashboard sessions. They can be listed and revoked
   (administrators: everyone's), and creating one needs a signed-in session,
   not another token.
+- Accounts: the owner manages every other account, administrators manage
+  developers and viewers; nobody changes their own role or disables
+  themselves. Account changes need a signed-in session, not an API token.
+  Disabling a user ends their sessions and stops their tokens; an
+  administrator's password reset also deletes their tokens. Changing your own
+  password ends your other sessions.
 - Roles: `owner`, `admin`, `developer`, `viewer`. Developers can deploy and
   change applications; viewers are read-only. The audit log is admin-only.
 
