@@ -20,7 +20,9 @@ pub use members::ProjectMember;
 mod users;
 pub use tokens::ApiTokenInfo;
 pub mod notifications;
+mod servers;
 pub use notifications::NotificationChannel;
+pub use servers::RemoteServer;
 
 pub use models::*;
 

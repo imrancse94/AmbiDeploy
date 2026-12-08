@@ -998,6 +998,36 @@ async fn test_notification(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct ServerInput {
+    name: String,
+}
+
+async fn list_servers(State(st): State<AppState>, ApiUser(u): ApiUser) -> ApiResult<Json<Value>> {
+    Ok(ok(crate::agents::list(&st, &u).await?))
+}
+
+async fn add_server(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Json(i): Json<ServerInput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let (id, join_code) = crate::agents::add(&st, &u, &i.name).await?;
+    Ok((
+        StatusCode::CREATED,
+        ok(json!({ "id": id, "join_code": join_code })),
+    ))
+}
+
+async fn delete_server(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    crate::agents::delete(&st, &u, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn openapi(ApiUser(_): ApiUser) -> Json<Value> {
     Json(crate::openapi::document())
 }
@@ -1006,6 +1036,8 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
         .route("/openapi.json", get(openapi))
+        .route("/servers", get(list_servers).post(add_server))
+        .route("/servers/{id}", delete(delete_server))
         .route(
             "/notifications",
             get(list_notifications).post(create_notification),

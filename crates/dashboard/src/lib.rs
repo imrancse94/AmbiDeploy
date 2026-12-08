@@ -10,6 +10,7 @@ pub mod data;
 pub mod notifications;
 pub mod pages;
 pub mod routing;
+pub mod servers;
 pub mod users;
 
 use leptos::prelude::*;
@@ -45,6 +46,7 @@ const NAV: &[(&str, &str, &str)] = &[
     ("backups", "/backups", "Backups"),
     ("registries", "/registries", "Registries"),
     ("audit", "/audit", "Audit Log"),
+    ("servers", "/servers", "Servers"),
     ("notifications", "/notifications", "Notifications"),
     ("users", "/users", "Users"),
     ("account", "/account", "Account"),
@@ -58,7 +60,7 @@ pub fn layout(ctx: &PageCtx, title: &str, body: impl IntoView + 'static) -> Stri
             matches!(ctx.role.as_str(), "owner" | "admin")
                 || !matches!(
                     *key,
-                    "users" | "notifications" | "proxy" | "certificates" | "registries" | "audit"
+                    "users" | "servers" | "notifications" | "proxy" | "certificates" | "registries" | "audit"
                 )
         })
         .map(|(key, href, label)| {

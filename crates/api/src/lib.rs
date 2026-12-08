@@ -3,6 +3,8 @@
 //! operations go to the privileged worker.
 
 pub mod access;
+pub mod agent_client;
+pub mod agents;
 pub mod api_v1;
 pub mod auth;
 pub mod backup;
@@ -24,6 +26,7 @@ pub mod ui_account;
 pub mod ui_data;
 pub mod ui_notifications;
 pub mod ui_routing;
+pub mod ui_servers;
 pub mod ui_users;
 pub mod users;
 pub mod webhook;
@@ -87,6 +90,7 @@ pub fn router(state: AppState) -> Router {
         .merge(ui_data::router())
         .merge(ui_notifications::router())
         .merge(ui_routing::router())
+        .merge(ui_servers::router())
         .merge(ui_users::router())
         .nest("/api/v1", api_v1::router())
         .layer(middleware::from_fn(origin_guard))
@@ -148,6 +152,16 @@ pub async fn serve(opts: CoreOptions) -> anyhow_lite::Result<()> {
     tokio::spawn(tls::run(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(notifications::run(state.clone()));
+    if let Some(addr) = cfg.agents.listen {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        tracing::info!(%addr, "agent listener");
+        let st = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = agents::serve(st, listener).await {
+                tracing::error!(error = %e, "agent listener failed");
+            }
+        });
+    }
     {
         let st = state.clone();
         tokio::spawn(async move { databases::reconcile(&st).await });

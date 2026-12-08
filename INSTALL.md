@@ -252,6 +252,11 @@ volumes, the database, master key and backups, so a later
 
 See [docs/updating.md](docs/updating.md#uninstall).
 
+## Remote agents
+
+A second server can report its health to this one. See
+[docs/agents.md](docs/agents.md).
+
 ## Docker Compose installation
 
 Requires Docker Engine with Compose v2.23 or newer on a Linux host.

@@ -332,3 +332,16 @@ AmbiDeploy defends against:
   | `chrono` | RUSTSEC-2026-0543 | pingora |
 
   They are tracked for replacement as upstream releases allow.
+
+## Remote agents
+
+- The agent listener is off unless configured. It has three endpoints; only
+  enrollment accepts a connection without a client certificate, and it needs
+  a one-time token that expires after 15 minutes.
+- A private CA (key encrypted with the master key) signs agent certificates.
+  Only the public key is taken from an agent's signing request.
+- A server's identity is its certificate fingerprint; removing the server
+  revokes it. Agents cannot send commands or read control plane data.
+- The listener caps connections (256), handshake time, request time and body
+  size. It has no per-address rate limit: restrict the port with a firewall.
+

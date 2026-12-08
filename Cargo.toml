@@ -35,8 +35,8 @@ ambideploy-acme = { path = "crates/acme" }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "fs", "signal", "sync", "time", "io-util", "process"] }
 axum = { version = "0.8.9", features = ["macros", "ws"] }
 tower = { version = "0.5", features = ["util", "limit", "timeout"] }
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1"] }
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1", "service"] }
 http-body-util = "0.1"
 pingora = { version = "=0.9.1", default-features = false, features = ["rustls", "proxy", "lb", "connection_filter"] }
 async-trait = "0.1"

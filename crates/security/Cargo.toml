@@ -21,6 +21,5 @@ subtle.workspace = true
 thiserror.workspace = true
 rustls.workspace = true
 x509-parser.workspace = true
+rcgen = { workspace = true, features = ["x509-parser"] }
 
-[dev-dependencies]
-rcgen.workspace = true

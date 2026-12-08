@@ -82,6 +82,10 @@ services:
     # install, and health checks reach application container IPs without
     # joining application networks.
     network_mode: host
+    # Remote agents (docs/agents.md). Empty means off.
+    environment:
+      AMBIDEPLOY_AGENTS_LISTEN: ${AMBIDEPLOY_AGENTS_LISTEN:-}
+      AMBIDEPLOY_AGENTS_HOST: ${AMBIDEPLOY_AGENTS_HOST:-}
     depends_on:
       init: { condition: service_completed_successfully }
       worker: { condition: service_started }

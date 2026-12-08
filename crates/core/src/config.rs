@@ -31,6 +31,20 @@ pub struct Config {
     pub acme: AcmeConfig,
     #[serde(default)]
     pub update: UpdateConfig,
+    #[serde(default)]
+    pub agents: AgentsConfig,
+}
+
+/// Connections from remote agents. Off unless both are set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsConfig {
+    /// Where the control plane listens, e.g. `0.0.0.0:8443`.
+    #[serde(default)]
+    pub listen: Option<SocketAddr>,
+    /// DNS name or IP address agents use to reach this server.
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 /// `ambideploy update`: where releases come from and which keys may sign
@@ -413,6 +427,7 @@ impl Default for Config {
             proxy: ProxyConfig::default(),
             acme: AcmeConfig::default(),
             update: UpdateConfig::default(),
+            agents: AgentsConfig::default(),
         }
     }
 }
@@ -432,6 +447,9 @@ impl Config {
         };
         cfg.apply_env(|k| std::env::var(k).ok())?;
         cfg.proxy.validate()?;
+        if cfg.agents.listen.is_some() != cfg.agents.host.is_some() {
+            return Err("agents.listen and agents.host must be set together".into());
+        }
         Ok(cfg)
     }
 
@@ -476,6 +494,14 @@ impl Config {
         if let Some(v) = get("AMBIDEPLOY_PROXY_CONNECTION_RATE") {
             self.proxy.connection_rate =
                 parse_rate(&v).map_err(|e| format!("AMBIDEPLOY_PROXY_CONNECTION_RATE: {e}"))?;
+        }
+        if let Some(v) = get("AMBIDEPLOY_AGENTS_LISTEN").filter(|v| !v.trim().is_empty()) {
+            self.agents.listen = Some(v.trim().parse().map_err(|_| {
+                format!("AMBIDEPLOY_AGENTS_LISTEN: expected address:port, got '{v}'")
+            })?);
+        }
+        if let Some(v) = get("AMBIDEPLOY_AGENTS_HOST").filter(|v| !v.trim().is_empty()) {
+            self.agents.host = Some(v.trim().to_string());
         }
         if let Some(v) = get("AMBIDEPLOY_PROXY_RATE_LIMIT") {
             self.proxy.rate_limit =

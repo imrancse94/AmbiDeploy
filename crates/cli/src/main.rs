@@ -198,6 +198,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: UserCmd,
     },
+    /// Run this server as a remote agent of another AmbiDeploy
+    Agent {
+        #[command(subcommand)]
+        cmd: AgentCmd,
+    },
     /// Print the version
     Version,
     /// Exit 0 if the given local service answers (container health checks)
@@ -237,6 +242,22 @@ enum Cmd {
     Ssl {
         #[command(subcommand)]
         cmd: SslCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// Enroll with a join code from the Servers page
+    Join {
+        #[arg(env = "AMBIDEPLOY_JOIN_CODE")]
+        code: String,
+        #[arg(long, default_value = "/opt/ambideploy/agent")]
+        dir: PathBuf,
+    },
+    /// Report to the control plane until stopped
+    Run {
+        #[arg(long, default_value = "/opt/ambideploy/agent")]
+        dir: PathBuf,
     },
 }
 
@@ -351,6 +372,26 @@ fn disable_2fa(cfg: &Config, username: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         println!("Two-factor authentication is off for {}.", user.username);
         Ok(())
+    })
+}
+
+fn agent(cmd: AgentCmd) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        match cmd {
+            AgentCmd::Join { code, dir } => {
+                ambideploy_api::agent_client::join(&code, &dir).await?;
+                println!("Joined. Start the agent with: ambideploy agent run");
+                Ok(())
+            }
+            AgentCmd::Run { dir } => {
+                init_tracing();
+                ambideploy_api::agent_client::run(&dir).await
+            }
+        }
     })
 }
 
@@ -599,6 +640,7 @@ fn main() -> ExitCode {
         Cmd::User {
             cmd: UserCmd::Disable2fa { username, config },
         } => Config::load(config.as_deref()).and_then(|c| disable_2fa(&c, &username)),
+        Cmd::Agent { cmd } => agent(cmd),
         Cmd::Version => {
             println!(
                 "ambideploy {} ({}/{})",
