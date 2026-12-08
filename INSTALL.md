@@ -114,9 +114,11 @@ sudo ambideploy setup-token
 
 ### Users
 
-Add accounts under **Users** in the dashboard. Roles apply to every project:
-developers can change and deploy applications, viewers can only read, and
-administrators also manage users, credentials and settings.
+Add accounts under **Users** in the dashboard. Administrators reach
+everything. Developers and viewers see only the projects they are added to
+(**Projects → Members**): developers can change and deploy there, viewers can
+only read. Create projects and shared credentials as an administrator. See
+[SECURITY.md](SECURITY.md) for the limits of this separation.
 
 ### Two-factor authentication
 

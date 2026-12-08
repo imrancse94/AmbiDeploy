@@ -165,21 +165,13 @@ async fn detail(
     headers: HeaderMap,
 ) -> Response {
     let c = ctx(&u, "domains", &headers);
-    let Some(d) = st.db.get_domain(&id).await.ok().flatten() else {
+    let Ok((d, owner)) = crate::access::domain(&st, &u, &id).await else {
         return (
             StatusCode::NOT_FOUND,
             page(ambideploy_dashboard::pages::not_found(&c), &headers),
         )
             .into_response();
     };
-    let app_name = st
-        .db
-        .get_application(&d.app_id)
-        .await
-        .ok()
-        .flatten()
-        .map(|a| a.name)
-        .unwrap_or_default();
     let p = &d.policy;
     let proxy = &st.cfg.proxy;
     let vm = DomainSettingsVm {
@@ -187,7 +179,7 @@ async fn detail(
         domain: d.domain.clone(),
         path_prefix: d.path_prefix.clone(),
         app_id: d.app_id.clone(),
-        app_name,
+        app_name: owner.name,
         ssl_enabled: d.ssl_enabled,
         websocket_enabled: d.websocket_enabled,
         maintenance: d.maintenance,
@@ -203,7 +195,7 @@ async fn detail(
         request_remove: p.request_headers.remove.join("\n"),
         response_set: join_set(&p.response_headers.set),
         response_remove: p.response_headers.remove.join("\n"),
-        can_write: u.can_write(),
+        can_write: u.can_write_on(&owner.project_id),
     };
     page(domain_settings(&c, vm), &headers)
 }

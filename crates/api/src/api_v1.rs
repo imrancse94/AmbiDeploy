@@ -9,6 +9,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::access::{self, require_backup_write};
 use crate::auth::{self, ApiUser, ClientIp};
 use crate::error::{ApiError, ApiResult};
 use crate::service::{self, AppInput, DomainInput, DomainUpdate, EnvInput, ProjectInput};
@@ -184,8 +185,41 @@ async fn update_user(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_projects(State(st): State<AppState>, ApiUser(_): ApiUser) -> ApiResult<Json<Value>> {
-    Ok(ok(st.db.list_projects().await?))
+#[derive(Deserialize)]
+struct MemberInput {
+    user_id: String,
+    role: String,
+}
+
+async fn list_members(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(access::members(&st, &u, &id).await?))
+}
+
+async fn set_member(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+    Json(i): Json<MemberInput>,
+) -> ApiResult<StatusCode> {
+    access::set_member(&st, &u, &id, &i.user_id, &i.role).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_member(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path((id, user_id)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    access::remove_member(&st, &u, &id, &user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_projects(State(st): State<AppState>, ApiUser(u): ApiUser) -> ApiResult<Json<Value>> {
+    Ok(ok(access::projects(&st, &u).await?))
 }
 
 async fn create_project(
@@ -210,10 +244,10 @@ async fn delete_project(
 
 async fn list_apps(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
     Query(p): Query<Page>,
 ) -> ApiResult<Json<Value>> {
-    Ok(ok(st.db.list_applications(p.project_id.as_deref()).await?))
+    Ok(ok(access::apps(&st, &u, p.project_id.as_deref()).await?))
 }
 
 async fn create_app(
@@ -229,14 +263,10 @@ async fn create_app(
 
 async fn get_app(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    Ok(ok(st
-        .db
-        .get_application(&id)
-        .await?
-        .ok_or(ApiError::NotFound)?))
+    Ok(ok(access::app(&st, &u, &id).await?))
 }
 
 async fn update_app(
@@ -259,13 +289,10 @@ async fn delete_app(
 
 async fn list_env(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    st.db
-        .get_application(&id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    access::app(&st, &u, &id).await?;
     let vars: Vec<Value> = service::list_env(&st, &id)
         .await?
         .into_iter()
@@ -295,17 +322,18 @@ async fn delete_env(
 
 async fn list_domains(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
     Query(p): Query<Page>,
 ) -> ApiResult<Json<Value>> {
-    Ok(ok(st.db.list_domains(p.app_id.as_deref()).await?))
+    Ok(ok(access::domains(&st, &u, p.app_id.as_deref()).await?))
 }
 
 async fn app_domains(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    access::app(&st, &u, &id).await?;
     Ok(ok(st.db.list_domains(Some(&id)).await?))
 }
 
@@ -332,8 +360,9 @@ async fn update_domain(
 
 async fn list_certificates(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
 ) -> ApiResult<Json<Value>> {
+    u.require_admin()?;
     Ok(ok(crate::tls::list_certificates(&st).await?))
 }
 
@@ -359,8 +388,9 @@ async fn delete_certificate(
 
 async fn certificate_status(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
 ) -> ApiResult<Json<Value>> {
+    u.require_admin()?;
     Ok(ok(crate::tls::status(&st).await?))
 }
 
@@ -417,32 +447,35 @@ async fn deploy(
 
 async fn list_deployments(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
     Query(p): Query<Page>,
 ) -> ApiResult<Json<Value>> {
-    Ok(ok(st
-        .db
-        .list_deployments(p.app_id.as_deref(), p.limit.clamp(1, 500))
-        .await?))
+    Ok(ok(access::deployments(
+        &st,
+        &u,
+        p.app_id.as_deref(),
+        p.limit.clamp(1, 500),
+    )
+    .await?))
 }
 
 async fn get_deployment(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let d = st.db.get_deployment(&id).await?.ok_or(ApiError::NotFound)?;
+    let (d, _) = access::deployment(&st, &u, &id).await?;
     let containers = st.db.list_containers(&id).await?;
     Ok(ok(json!({ "deployment": d, "containers": containers })))
 }
 
 async fn deployment_logs(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
     Path(id): Path<String>,
     Query(q): Query<LogQuery>,
 ) -> ApiResult<Json<Value>> {
-    st.db.get_deployment(&id).await?.ok_or(ApiError::NotFound)?;
+    access::deployment(&st, &u, &id).await?;
     Ok(ok(st
         .db
         .deployment_logs_after(&id, q.after.max(0), q.limit.clamp(1, 5000))
@@ -471,22 +504,39 @@ async fn rollback(
 
 async fn containers(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
     Query(p): Query<Page>,
 ) -> ApiResult<Json<Value>> {
-    let list = st
+    let mine = access::visible_apps_filter(&st, &u).await?;
+    let mut list = st
         .worker
         .list(p.app_id.as_deref())
         .await
         .map_err(|e| ApiError::Unavailable(e.to_string()))?;
+    if let Some(mine) = mine {
+        list.retain(|c| c.app_id.as_ref().is_some_and(|a| mine.contains(a)));
+    }
     Ok(ok(list))
 }
 
 async fn container_logs(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    if let Some(mine) = access::visible_apps_filter(&st, &u).await? {
+        let list = st
+            .worker
+            .list(None)
+            .await
+            .map_err(|e| ApiError::Unavailable(e.to_string()))?;
+        let allowed = list
+            .iter()
+            .any(|c| c.id == id && c.app_id.as_ref().is_some_and(|a| mine.contains(a)));
+        if !allowed {
+            return Err(ApiError::NotFound);
+        }
+    }
     let lines = st
         .worker
         .logs(&id, 200)
@@ -495,11 +545,13 @@ async fn container_logs(
     Ok(ok(lines))
 }
 
-async fn proxy_routes(State(st): State<AppState>, ApiUser(_): ApiUser) -> ApiResult<Json<Value>> {
+async fn proxy_routes(State(st): State<AppState>, ApiUser(u): ApiUser) -> ApiResult<Json<Value>> {
+    u.require_admin()?;
     Ok(ok(st.db.latest_route_snapshot().await?))
 }
 
-async fn proxy_status(State(st): State<AppState>, ApiUser(_): ApiUser) -> ApiResult<Json<Value>> {
+async fn proxy_status(State(st): State<AppState>, ApiUser(u): ApiUser) -> ApiResult<Json<Value>> {
+    u.require_admin()?;
     let status = crate::internal::proxy_get(&st, "/status")
         .await
         .ok_or_else(|| ApiError::Unavailable("proxy unreachable".into()))?;
@@ -566,8 +618,9 @@ async fn metrics(State(st): State<AppState>, ApiUser(u): ApiUser) -> ApiResult<R
 
 async fn list_registries(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
 ) -> ApiResult<Json<Value>> {
+    u.require_admin()?;
     Ok(ok(st.db.list_registries().await?))
 }
 
@@ -662,10 +715,11 @@ async fn database_action(
 
 async fn database_backups(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
     Path(id): Path<String>,
     Query(p): Query<Page>,
 ) -> ApiResult<Json<Value>> {
+    access::database(&st, &u, &id).await?;
     Ok(ok(st
         .db
         .list_backups(Some("database"), Some(&id), p.limit)
@@ -677,8 +731,8 @@ async fn backup_database_now(
     ApiUser(u): ApiUser,
     Path(id): Path<String>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    u.require_write()?;
-    let db = st.db.get_database(&id).await?.ok_or(ApiError::NotFound)?;
+    let db = access::database(&st, &u, &id).await?;
+    u.require_write_on(&db.project_id)?;
     Ok((
         StatusCode::ACCEPTED,
         ok(crate::backup::start_database_backup(&st, &db, "manual", Some(&u)).await?),
@@ -697,25 +751,25 @@ struct BackupQuery {
 
 async fn list_backups(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
     Query(q): Query<BackupQuery>,
 ) -> ApiResult<Json<Value>> {
-    Ok(ok(st
-        .db
-        .list_backups(q.kind.as_deref(), q.source_id.as_deref(), q.limit)
-        .await?))
+    Ok(ok(access::backups(
+        &st,
+        &u,
+        q.kind.as_deref(),
+        q.source_id.as_deref(),
+        q.limit,
+    )
+    .await?))
 }
 
 async fn get_backup(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    Ok(ok(st
-        .db
-        .get_backup(&id)
-        .await?
-        .ok_or(ApiError::NotFound)?))
+    Ok(ok(access::backup(&st, &u, &id).await?))
 }
 
 async fn delete_backup(
@@ -732,8 +786,8 @@ async fn verify_backup(
     ApiUser(u): ApiUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    u.require_write()?;
-    let b = st.db.get_backup(&id).await?.ok_or(ApiError::NotFound)?;
+    let b = access::backup(&st, &u, &id).await?;
+    require_backup_write(&st, &u, &b).await?;
     let header = crate::backup::verify(&st, &b).await?;
     Ok(ok(json!({ "valid": true, "header": header })))
 }
@@ -783,8 +837,9 @@ async fn backup_control_plane_now(
 
 async fn get_backup_settings(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
 ) -> ApiResult<Json<Value>> {
+    u.require_admin()?;
     Ok(ok(crate::backup::cp_settings(&st).await?))
 }
 
@@ -798,8 +853,9 @@ async fn put_backup_settings(
 
 async fn list_destinations(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
 ) -> ApiResult<Json<Value>> {
+    u.require_admin()?;
     Ok(ok(st.db.list_backup_destinations().await?))
 }
 
@@ -825,8 +881,9 @@ async fn delete_destination(
 
 async fn list_git_credentials(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
 ) -> ApiResult<Json<Value>> {
+    u.require_admin()?;
     Ok(ok(st.db.list_git_credentials().await?))
 }
 
@@ -852,9 +909,10 @@ async fn delete_git_credential(
 
 async fn list_volumes(
     State(st): State<AppState>,
-    ApiUser(_): ApiUser,
+    ApiUser(u): ApiUser,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    access::app(&st, &u, &id).await?;
     Ok(ok(st.db.list_volumes(&id).await?))
 }
 
@@ -886,12 +944,7 @@ async fn get_webhook(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    u.require_write()?;
-    let app = st
-        .db
-        .get_application(&id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let app = access::app_write(&st, &u, &id).await?;
     let base = service::public_base(&st, &headers);
     Ok(ok(json!({
         "secret": service::webhook_secret(&st, &app),
@@ -923,6 +976,8 @@ pub fn router() -> Router<AppState> {
         .route("/users/{id}", axum::routing::patch(update_user))
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/{id}", delete(delete_project))
+        .route("/projects/{id}/members", get(list_members).post(set_member))
+        .route("/projects/{id}/members/{user_id}", delete(remove_member))
         .route("/applications", get(list_apps).post(create_app))
         .route(
             "/applications/{id}",

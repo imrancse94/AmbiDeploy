@@ -90,17 +90,23 @@ fn sign(secret: &str, body: &str) -> String {
     ambideploy_security::sign_hmac_sha256(secret.as_bytes(), body.as_bytes())
 }
 
-async fn project(st: &AppState, auth: &str) -> String {
-    let r = call(
-        st,
-        "POST",
-        "/api/v1/projects",
-        Some(json!({"name": "demo"})),
-        &[("authorization", auth)],
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text);
-    r.json["data"]["id"].as_str().unwrap().to_string()
+/// A project every existing developer and viewer is a member of.
+async fn project(st: &AppState) -> String {
+    let p = st.db.create_project("demo", "").await.unwrap().id;
+    join(st, &p).await;
+    p
+}
+
+/// Developers and viewers only reach projects they belong to.
+async fn join(st: &AppState, project_id: &str) {
+    for u in st.db.list_users().await.unwrap() {
+        if matches!(u.role.as_str(), "developer" | "viewer") {
+            st.db
+                .set_project_member(project_id, &u.id, &u.role)
+                .await
+                .unwrap();
+        }
+    }
 }
 
 #[tokio::test]
@@ -108,7 +114,7 @@ async fn sources_are_validated() {
     let st = setup().await;
     let dev = token_for(&st, "dev", "developer").await;
     let a = [("authorization", dev.as_str())];
-    let p = project(&st, &dev).await;
+    let p = project(&st).await;
     let cases = [
         (
             json!({"source_type": "git", "git_url": "file:///etc"}),
@@ -188,6 +194,7 @@ async fn sources_are_validated() {
             .ends_with(&format!("/api/v1/webhooks/github/{id}"))
     );
     let viewer = token_for(&st, "view", "viewer").await;
+    join(&st, &p).await;
     let r = call(
         &st,
         "GET",
@@ -304,7 +311,7 @@ async fn credentials_are_encrypted_and_admin_only() {
 
 /// Create a Git app and return (id, webhook secret).
 async fn git_app(st: &AppState, auth: &str, branch: Option<&str>) -> (String, String) {
-    let p = project(st, auth).await;
+    let p = project(st).await;
     let mut body = json!({
         "project_id": p, "name": "web", "source_type": "git", "internal_port": 3000,
         "git_url": "https://github.com/org/app.git"
@@ -469,7 +476,7 @@ async fn gitlab_webhook_uses_token_and_default_branch() {
 async fn deploy_hook_requires_fresh_signature_and_same_repository() {
     let st = setup().await;
     let dev = token_for(&st, "dev", "developer").await;
-    let p = project(&st, &dev).await;
+    let p = project(&st).await;
     let r = call(
         &st,
         "POST",

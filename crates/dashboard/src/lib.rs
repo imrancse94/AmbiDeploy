@@ -52,7 +52,13 @@ const NAV: &[(&str, &str, &str)] = &[
 pub fn layout(ctx: &PageCtx, title: &str, body: impl IntoView + 'static) -> String {
     let nav = NAV
         .iter()
-        .filter(|(key, ..)| *key != "users" || matches!(ctx.role.as_str(), "owner" | "admin"))
+        .filter(|(key, ..)| {
+            matches!(ctx.role.as_str(), "owner" | "admin")
+                || !matches!(
+                    *key,
+                    "users" | "proxy" | "certificates" | "registries" | "audit"
+                )
+        })
         .map(|(key, href, label)| {
             let active = *key == ctx.nav;
             view! { <a href=*href class=if active { "nav-item active" } else { "nav-item" }>{*label}</a> }

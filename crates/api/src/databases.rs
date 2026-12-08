@@ -199,7 +199,7 @@ pub fn provision(state: &AppState, db: ManagedDatabase, pull: bool) {
 }
 
 pub async fn create(state: &AppState, u: &AuthUser, i: DatabaseInput) -> ApiResult<DatabaseView> {
-    u.require_write()?;
+    u.require_write_on(&i.project_id)?;
     let name = i.name.trim().to_string();
     validate_resource_name(&name)?;
     state
@@ -270,7 +270,7 @@ pub async fn create(state: &AppState, u: &AuthUser, i: DatabaseInput) -> ApiResu
 }
 
 pub async fn get(state: &AppState, u: &AuthUser, id: &str) -> ApiResult<DatabaseView> {
-    let db = state.db.get_database(id).await?.ok_or(ApiError::NotFound)?;
+    let db = crate::access::database(state, u, id).await?;
     view(state, u, db, true).await
 }
 
@@ -281,6 +281,9 @@ pub async fn list(
 ) -> ApiResult<Vec<DatabaseView>> {
     let mut out = Vec::new();
     for db in state.db.list_databases(project_id).await? {
+        if !u.can_see(&db.project_id) {
+            continue;
+        }
         out.push(view(state, u, db, false).await?);
     }
     Ok(out)
@@ -302,7 +305,7 @@ pub async fn view(
     } else {
         (None, None)
     };
-    let connection = if u.can_write() {
+    let connection = if u.can_write_on(&db.project_id) {
         let c = credentials(state, &db)?;
         let host = state
             .cfg
@@ -340,8 +343,8 @@ pub async fn update(
     id: &str,
     i: DatabaseSettingsInput,
 ) -> ApiResult<DatabaseView> {
-    u.require_write()?;
-    let db = state.db.get_database(id).await?.ok_or(ApiError::NotFound)?;
+    let db = crate::access::database(state, u, id).await?;
+    u.require_write_on(&db.project_id)?;
     let engine = engine_of(&db)?;
     let version = i.version.trim().to_string();
     dbengine::validate_engine_version(engine, &version)?;
@@ -425,8 +428,8 @@ pub async fn action(
     id: &str,
     action: &str,
 ) -> ApiResult<DatabaseView> {
-    u.require_write()?;
-    let db = state.db.get_database(id).await?.ok_or(ApiError::NotFound)?;
+    let db = crate::access::database(state, u, id).await?;
+    u.require_write_on(&db.project_id)?;
     if db.status == "creating" {
         return Err(ApiError::Conflict(
             "the database is still being created".into(),

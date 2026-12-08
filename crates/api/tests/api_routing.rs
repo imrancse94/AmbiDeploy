@@ -237,7 +237,22 @@ async fn domain_settings_reach_the_route_snapshot() {
     let snap = st.db.latest_route_snapshot().await.unwrap().unwrap();
     assert_eq!(snap.version, version, "a refused update must not publish");
 
-    // Viewers cannot change settings.
+    // Viewers cannot change settings, and non-members cannot see them.
+    let patch = Some(json!({"maintenance": false}));
+    let r = api(&st, "PATCH", &uri, patch, &viewer).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+    let member = st
+        .db
+        .get_user_by_username("watcher")
+        .await
+        .unwrap()
+        .unwrap();
+    for p in st.db.list_projects().await.unwrap() {
+        st.db
+            .set_project_member(&p.id, &member.id, "viewer")
+            .await
+            .unwrap();
+    }
     let r = api(
         &st,
         "PATCH",

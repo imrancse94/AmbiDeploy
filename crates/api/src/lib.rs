@@ -2,6 +2,7 @@
 //! engine and route publication. Has no Docker socket access; container
 //! operations go to the privileged worker.
 
+pub mod access;
 pub mod api_v1;
 pub mod auth;
 pub mod backup;

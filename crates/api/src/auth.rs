@@ -1,5 +1,6 @@
 //! Sessions, API tokens, CSRF, roles and login rate limiting.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
@@ -26,21 +27,13 @@ pub struct AuthUser {
     pub via_token: bool,
     pub session_hash: Option<String>,
     pub ip: Option<IpAddr>,
+    /// Project id to project role; unused for administrators.
+    pub projects: HashMap<String, String>,
 }
 
 impl AuthUser {
-    pub fn can_write(&self) -> bool {
-        matches!(self.user.role.as_str(), "owner" | "admin" | "developer")
-    }
     pub fn is_admin(&self) -> bool {
         matches!(self.user.role.as_str(), "owner" | "admin")
-    }
-    pub fn require_write(&self) -> Result<(), ApiError> {
-        if self.can_write() {
-            Ok(())
-        } else {
-            Err(ApiError::Forbidden)
-        }
     }
     pub fn require_admin(&self) -> Result<(), ApiError> {
         if self.is_admin() {
@@ -93,6 +86,10 @@ pub fn client_ip(parts: &Parts) -> Option<IpAddr> {
     }
 }
 
+async fn memberships(state: &AppState, user: &User) -> Result<HashMap<String, String>, ApiError> {
+    Ok(state.db.memberships(&user.id).await?.into_iter().collect())
+}
+
 async fn resolve(parts: &Parts, state: &AppState) -> Result<AuthUser, ApiError> {
     let ip = client_ip(parts);
     if let Some(tok) = parts
@@ -107,6 +104,7 @@ async fn resolve(parts: &Parts, state: &AppState) -> Result<AuthUser, ApiError> 
             .await?
             .ok_or(ApiError::Unauthorized)?;
         return Ok(AuthUser {
+            projects: memberships(state, &user).await?,
             user,
             csrf: String::new(),
             via_token: true,
@@ -125,6 +123,7 @@ async fn resolve(parts: &Parts, state: &AppState) -> Result<AuthUser, ApiError> 
         .await?
         .ok_or(ApiError::Unauthorized)?;
     Ok(AuthUser {
+        projects: memberships(state, &user).await?,
         user,
         csrf: session.csrf_token,
         via_token: false,

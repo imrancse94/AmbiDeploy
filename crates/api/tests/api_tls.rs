@@ -160,7 +160,7 @@ async fn certificate_upload_is_validated_encrypted_and_admin_only() {
         "GET",
         "/api/v1/certificates",
         None,
-        &[("authorization", &dev)],
+        &[("authorization", &admin)],
     )
     .await;
     assert_eq!(list.status, StatusCode::OK);

@@ -235,6 +235,8 @@ async fn database_backup_restore_and_control_plane() {
     let dest = v["data"]["id"].as_str().unwrap().to_string();
     assert!(v["data"].get("secret_enc").is_none());
 
+    join(&st, &project).await;
+
     // Only administrators may expose a database port.
     let (s, _) = call(
         &st,
@@ -516,4 +518,16 @@ async fn database_backup_restore_and_control_plane() {
         .remove_network(&ambideploy_core::worker_api::project_network(&project))
         .await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Developers and viewers only reach projects they belong to.
+async fn join(st: &AppState, project_id: &str) {
+    for u in st.db.list_users().await.unwrap() {
+        if matches!(u.role.as_str(), "developer" | "viewer") {
+            st.db
+                .set_project_member(project_id, &u.id, &u.role)
+                .await
+                .unwrap();
+        }
+    }
 }

@@ -13,6 +13,7 @@ use serde::Deserialize;
 use ambideploy_core::dbengine::ALL_ENGINES;
 use ambideploy_dashboard::data::{self, BackupRow, ConnectionVm, DatabaseDetailVm, DatabaseRow};
 
+use crate::access;
 use crate::auth::UiUser;
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -43,13 +44,15 @@ async fn project_names(st: &AppState) -> HashMap<String, String> {
 }
 
 async fn list_page(State(st): State<AppState>, UiUser(u): UiUser, headers: HeaderMap) -> Response {
-    let names = project_names(&st).await;
+    let mut names = project_names(&st).await;
+    names.retain(|id, _| u.can_see(id));
     let rows = st
         .db
         .list_databases(None)
         .await
         .unwrap_or_default()
         .into_iter()
+        .filter(|d| u.can_see(&d.project_id))
         .map(|d| DatabaseRow {
             project: names.get(&d.project_id).cloned().unwrap_or_default(),
             id: d.id,
@@ -61,7 +64,10 @@ async fn list_page(State(st): State<AppState>, UiUser(u): UiUser, headers: Heade
             created_at: d.created_at,
         })
         .collect();
-    let mut projects: Vec<(String, String)> = names.into_iter().collect();
+    let mut projects: Vec<(String, String)> = names
+        .into_iter()
+        .filter(|(id, _)| u.can_write_on(id))
+        .collect();
     projects.sort_by(|a, b| a.1.cmp(&b.1));
     let engines = ALL_ENGINES
         .iter()
@@ -80,7 +86,7 @@ async fn list_page(State(st): State<AppState>, UiUser(u): UiUser, headers: Heade
             rows,
             projects,
             engines,
-            u.can_write(),
+            u.can_write_somewhere(),
         ),
         &headers,
     )
@@ -178,7 +184,7 @@ async fn detail(
         }),
         destinations,
         backups,
-        can_write: u.can_write(),
+        can_write: u.can_write_on(&d.project_id),
         can_admin: u.is_admin(),
         id: d.id,
         name: d.name,
@@ -270,8 +276,8 @@ async fn backup_now(
 ) -> Response {
     let res = async {
         u.check_csrf(&f.csrf)?;
-        u.require_write()?;
-        let db = st.db.get_database(&id).await?.ok_or(ApiError::NotFound)?;
+        let db = access::database(&st, &u, &id).await?;
+        u.require_write_on(&db.project_id)?;
         backup::start_database_backup(&st, &db, "manual", Some(&u)).await?;
         Ok("Backup started; refresh to see when it finishes.".to_string())
     }
@@ -296,7 +302,7 @@ async fn delete(
 ) -> Response {
     let res = async {
         u.check_csrf(&f.csrf)?;
-        let d = st.db.get_database(&id).await?.ok_or(ApiError::NotFound)?;
+        let d = access::database(&st, &u, &id).await?;
         if f.confirm.trim() != d.name {
             return Err(ApiError::BadRequest(
                 "confirmation did not match the database name".into(),
@@ -324,17 +330,13 @@ async fn backups_page(
     UiUser(u): UiUser,
     headers: HeaderMap,
 ) -> Response {
-    let cp = st
-        .db
-        .list_backups(Some("control_plane"), None, 50)
+    let cp = access::backups(&st, &u, Some("control_plane"), None, 50)
         .await
         .unwrap_or_default()
         .into_iter()
         .map(backup_row)
         .collect();
-    let dbs = st
-        .db
-        .list_backups(Some("database"), None, 100)
+    let dbs = access::backups(&st, &u, Some("database"), None, 100)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -346,6 +348,7 @@ async fn backups_page(
         .await
         .unwrap_or_default()
         .into_iter()
+        .filter(|_| u.is_admin())
         .map(|d| data::DestinationRow {
             id: d.id,
             name: d.name,
@@ -362,8 +365,12 @@ async fn backups_page(
         interval_hours: s.as_ref().and_then(|s| s.interval_hours),
         retention: s.as_ref().map(|s| s.retention).unwrap_or(7),
         destination_id: s.and_then(|s| s.destination_id),
-        backups_dir: st.cfg.backups_dir().display().to_string(),
-        can_write: u.can_write(),
+        backups_dir: if u.is_admin() {
+            st.cfg.backups_dir().display().to_string()
+        } else {
+            String::new()
+        },
+        can_write: u.can_write_somewhere(),
         can_admin: u.is_admin(),
     };
     page(data::backups(&ctx(&u, "backups", &headers), vm), &headers)
@@ -498,8 +505,8 @@ async fn verify(
     let to = back_to(&st, &id).await;
     let res = async {
         u.check_csrf(&f.csrf)?;
-        u.require_write()?;
-        let b = st.db.get_backup(&id).await?.ok_or(ApiError::NotFound)?;
+        let b = access::backup(&st, &u, &id).await?;
+        access::require_backup_write(&st, &u, &b).await?;
         backup::verify(&st, &b).await?;
         Ok("Backup verified: checksum and encryption intact.".to_string())
     }

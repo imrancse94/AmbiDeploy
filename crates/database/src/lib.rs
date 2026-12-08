@@ -11,10 +11,12 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Pool, Sqlite};
 
 pub mod backups;
+mod members;
 pub mod models;
 pub mod repo;
 mod tokens;
 mod two_factor;
+pub use members::ProjectMember;
 mod users;
 pub use tokens::ApiTokenInfo;
 

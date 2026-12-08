@@ -96,8 +96,16 @@ AmbiDeploy defends against:
   Disabling a user ends their sessions and stops their tokens; an
   administrator's password reset also deletes their tokens. Changing your own
   password ends your other sessions.
-- Roles: `owner`, `admin`, `developer`, `viewer`. Developers can deploy and
-  change applications; viewers are read-only. The audit log is admin-only.
+- Roles: `owner`, `admin`, `developer`, `viewer`. Owners and administrators
+  reach everything. Developers and viewers reach only the projects they are
+  members of; anything else answers "not found". Writing needs the developer
+  role both on the account and on the project.
+- Administrators only: projects and members, users, shared registry and Git
+  credentials, certificates, proxy views, offsite storage, control-plane
+  backups, the audit log, wildcard domains.
+- Members cannot add a host name that another project serves (including one
+  inside its wildcard), attach a shared credential to an application, or
+  change the repository or registry host of one that has it.
 
 **Web hardening**
 - Headers: CSP `default-src 'self'` with no inline scripts,
@@ -303,7 +311,10 @@ AmbiDeploy defends against:
 - **Application volumes are not backed up**, only managed databases and the
   control plane.
 - **Two-factor authentication cannot be made mandatory.**
-- **Project-level permissions** are not enforced yet; roles apply globally.
+- **Project membership is not isolation against hostile tenants.** Builds
+  and Compose deployments run on the shared Docker Engine and are given all
+  configured registry logins, so a developer on any project can pull any
+  image those logins reach.
 - **Dependency advisories.** `cargo audit` reports no vulnerabilities. It
   reports five *unmaintained* crates, all pulled in by Pingora or Leptos:
 

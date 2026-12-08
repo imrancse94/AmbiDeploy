@@ -14,6 +14,7 @@ use serde::Deserialize;
 use ambideploy_dashboard::pages::{self, *};
 use ambideploy_dashboard::{Flash, PageCtx};
 
+use crate::access;
 use crate::auth::{self, AuthUser, ClientIp, UiUser};
 use crate::error::ApiError;
 use crate::service::{self, AppInput, DomainInput, EnvInput, ProjectInput};
@@ -109,6 +110,12 @@ fn dep_row(d: &ambideploy_database::Deployment, names: &HashMap<String, String>)
         trigger: d.trigger.clone(),
         created_at: d.created_at,
     }
+}
+
+/// The answer for pages only administrators may open.
+fn forbidden(u: &AuthUser, nav: &'static str, headers: &HeaderMap) -> Response {
+    let c = ctx(u, nav, headers);
+    (StatusCode::FORBIDDEN, page(pages::not_found(&c), headers)).into_response()
 }
 
 async fn app_names(st: &AppState) -> HashMap<String, String> {
@@ -315,17 +322,22 @@ async fn setup_submit(
 // ----------------------------------------------------------------- pages
 
 async fn overview(State(st): State<AppState>, UiUser(u): UiUser, headers: HeaderMap) -> Response {
+    let mine = access::apps(&st, &u, None).await.unwrap_or_default();
     let names = app_names(&st).await;
-    let recent = st
-        .db
-        .list_deployments(None, 10)
+    let recent = access::deployments(&st, &u, None, 10)
         .await
         .unwrap_or_default()
         .iter()
         .map(|d| dep_row(d, &names))
         .collect();
     let worker = st.worker.system().await.ok();
-    let proxy = crate::internal::proxy_get(&st, "/metrics").await.map(|m| {
+    // Server-wide proxy and container figures are for administrators.
+    let proxy_metrics = if u.is_admin() {
+        crate::internal::proxy_get(&st, "/metrics").await
+    } else {
+        None
+    };
+    let proxy = proxy_metrics.map(|m| {
         let kv: HashMap<String, String> = crate::internal::parse_metrics(&m).into_iter().collect();
         let n = |k: &str| kv.get(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
         ProxySummary {
@@ -336,20 +348,29 @@ async fn overview(State(st): State<AppState>, UiUser(u): UiUser, headers: Header
             unhealthy_upstreams: n("ambideploy_proxy_unhealthy_upstreams") as u64,
         }
     });
-    let routes = st
-        .db
-        .latest_route_snapshot()
-        .await
-        .ok()
-        .flatten()
-        .map(|s| s.routes.len())
-        .unwrap_or(0);
+    let routes = if u.is_admin() {
+        st.db
+            .latest_route_snapshot()
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.routes.len())
+            .unwrap_or(0)
+    } else {
+        access::domains(&st, &u, None)
+            .await
+            .map(|d| d.len())
+            .unwrap_or(0)
+    };
     let vm = OverviewVm {
         system: tokio::task::spawn_blocking(crate::monitor::snapshot)
             .await
             .unwrap_or_default(),
-        apps: names.len(),
-        managed_containers: worker.as_ref().map(|w| w.managed_containers),
+        apps: mine.len(),
+        managed_containers: worker
+            .as_ref()
+            .filter(|_| u.is_admin())
+            .map(|w| w.managed_containers),
         docker_version: worker.map(|w| w.docker_version),
         routes,
         proxy,
@@ -362,10 +383,8 @@ async fn overview(State(st): State<AppState>, UiUser(u): UiUser, headers: Header
 }
 
 async fn projects(State(st): State<AppState>, UiUser(u): UiUser, headers: HeaderMap) -> Response {
-    let apps = st.db.list_applications(None).await.unwrap_or_default();
-    let rows = st
-        .db
-        .list_projects()
+    let apps = access::apps(&st, &u, None).await.unwrap_or_default();
+    let rows = access::projects(&st, &u)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -378,7 +397,7 @@ async fn projects(State(st): State<AppState>, UiUser(u): UiUser, headers: Header
         })
         .collect();
     page(
-        pages::projects(&ctx(&u, "projects", &headers), rows, u.can_write()),
+        pages::projects(&ctx(&u, "projects", &headers), rows, u.is_admin()),
         &headers,
     )
 }
@@ -440,16 +459,14 @@ async fn apps(
     Query(q): Query<AppsQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let projects = st.db.list_projects().await.unwrap_or_default();
+    let projects = access::projects(&st, &u).await.unwrap_or_default();
     let pnames: HashMap<String, String> = projects
         .iter()
         .map(|p| (p.id.clone(), p.name.clone()))
         .collect();
-    let domains = st.db.list_domains(None).await.unwrap_or_default();
+    let domains = access::domains(&st, &u, None).await.unwrap_or_default();
     let mut rows = Vec::new();
-    for a in st
-        .db
-        .list_applications(q.project.as_deref())
+    for a in access::apps(&st, &u, q.project.as_deref())
         .await
         .unwrap_or_default()
     {
@@ -489,8 +506,10 @@ async fn apps(
             name: a.name,
         });
     }
+    // The create forms offer only writable projects.
     let prow = projects
         .into_iter()
+        .filter(|p| u.can_write_on(&p.id))
         .map(|p| ProjectRow {
             id: p.id,
             name: p.name,
@@ -499,7 +518,7 @@ async fn apps(
             created_at: p.created_at,
         })
         .collect();
-    let (creds, regs) = source_choices(&st).await;
+    let (creds, regs) = source_choices(&st, &u, None).await;
     page(
         pages::apps(
             &ctx(&u, "apps", &headers),
@@ -507,7 +526,7 @@ async fn apps(
             prow,
             creds,
             regs,
-            u.can_write(),
+            u.can_write_somewhere(),
         ),
         &headers,
     )
@@ -612,7 +631,7 @@ async fn app_detail(
     headers: HeaderMap,
 ) -> Response {
     let c = ctx(&u, "apps", &headers);
-    let Ok(Some(a)) = st.db.get_application(&id).await else {
+    let Ok(a) = access::app(&st, &u, &id).await else {
         return (StatusCode::NOT_FOUND, page(pages::not_found(&c), &headers)).into_response();
     };
     let names = HashMap::from([(a.id.clone(), a.name.clone())]);
@@ -674,7 +693,7 @@ async fn app_detail(
             deployment_id: k.deployment_id,
         })
         .collect();
-    let (credentials, registries) = source_choices(&st).await;
+    let (credentials, registries) = source_choices(&st, &u, Some(&a)).await;
     let volumes = st
         .db
         .list_volumes(&a.id)
@@ -683,7 +702,7 @@ async fn app_detail(
         .into_iter()
         .map(|v| (v.name, v.mount_path))
         .collect();
-    let webhook = if u.can_write() {
+    let webhook = if u.can_write_on(&a.project_id) {
         service::webhook_secret(&st, &a).map(|secret| {
             let base = service::public_base(&st, &headers);
             pages::WebhookVm {
@@ -737,18 +756,28 @@ async fn app_detail(
         domains,
         deployments,
         containers,
-        can_write: u.can_write(),
+        can_write: u.can_write_on(&a.project_id),
     };
     page(pages::app_detail(&c, vm), &headers)
 }
 
-async fn source_choices(st: &AppState) -> (Vec<pages::Choice>, Vec<pages::Choice>) {
+/// Credential choices. Members only see the ones already on the application,
+/// so saving its form keeps them.
+async fn source_choices(
+    st: &AppState,
+    u: &AuthUser,
+    app: Option<&ambideploy_database::Application>,
+) -> (Vec<pages::Choice>, Vec<pages::Choice>) {
+    let admin = u.is_admin();
+    let git = app.and_then(|a| a.git_credential_id.clone());
+    let registry = app.and_then(|a| a.registry_id.clone());
     let creds = st
         .db
         .list_git_credentials()
         .await
         .unwrap_or_default()
         .into_iter()
+        .filter(|c| admin || git.as_ref() == Some(&c.id))
         .map(|c| (c.id, c.name))
         .collect();
     let regs = st
@@ -757,6 +786,7 @@ async fn source_choices(st: &AppState) -> (Vec<pages::Choice>, Vec<pages::Choice
         .await
         .unwrap_or_default()
         .into_iter()
+        .filter(|r| admin || registry.as_ref() == Some(&r.id))
         .map(|r| (r.id, format!("{} ({})", r.name, r.server)))
         .collect();
     (creds, regs)
@@ -832,6 +862,9 @@ async fn registries_page(
     UiUser(u): UiUser,
     headers: HeaderMap,
 ) -> Response {
+    if !u.is_admin() {
+        return forbidden(&u, "registries", &headers);
+    }
     let regs = st
         .db
         .list_registries()
@@ -1151,9 +1184,7 @@ async fn deployments(
     headers: HeaderMap,
 ) -> Response {
     let names = app_names(&st).await;
-    let rows = st
-        .db
-        .list_deployments(None, 100)
+    let rows = access::deployments(&st, &u, None, 100)
         .await
         .unwrap_or_default()
         .iter()
@@ -1172,11 +1203,10 @@ async fn deployment_detail(
     headers: HeaderMap,
 ) -> Response {
     let c = ctx(&u, "deployments", &headers);
-    let Ok(Some(d)) = st.db.get_deployment(&id).await else {
+    let Ok((d, owner)) = access::deployment(&st, &u, &id).await else {
         return (StatusCode::NOT_FOUND, page(pages::not_found(&c), &headers)).into_response();
     };
     let names = app_names(&st).await;
-    let app = st.db.get_application(&d.app_id).await.ok().flatten();
     let logs = st
         .db
         .deployment_logs_after(&id, 0, 5000)
@@ -1201,8 +1231,8 @@ async fn deployment_detail(
         finished_at: d.finished_at,
         logs,
         terminal,
-        can_write: u.can_write(),
-        is_current: app.and_then(|a| a.current_deployment_id).as_deref() == Some(d.id.as_str()),
+        can_write: u.can_write_on(&owner.project_id),
+        is_current: owner.current_deployment_id.as_deref() == Some(d.id.as_str()),
     };
     page(pages::deployment_detail(&c, vm), &headers)
 }
@@ -1244,8 +1274,21 @@ async fn deployment_rollback(
 }
 
 async fn containers(State(st): State<AppState>, UiUser(u): UiUser, headers: HeaderMap) -> Response {
+    let mine = access::visible_apps_filter(&st, &u)
+        .await
+        .unwrap_or_default();
+    // A failed lookup must not widen what a member sees.
+    let mine = if u.is_admin() {
+        None
+    } else {
+        Some(mine.unwrap_or_default())
+    };
     let rows = st.worker.list(None).await.ok().map(|v| {
         v.into_iter()
+            .filter(|k| {
+                mine.as_ref()
+                    .is_none_or(|m| k.app_id.as_ref().is_some_and(|a| m.contains(a)))
+            })
             .map(|k| ContainerRow {
                 id: k.id,
                 name: k.name,
@@ -1263,6 +1306,9 @@ async fn containers(State(st): State<AppState>, UiUser(u): UiUser, headers: Head
 }
 
 async fn proxy(State(st): State<AppState>, UiUser(u): UiUser, headers: HeaderMap) -> Response {
+    if !u.is_admin() {
+        return forbidden(&u, "proxy", &headers);
+    }
     let status = crate::internal::proxy_get(&st, "/status")
         .await
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
@@ -1306,9 +1352,7 @@ async fn proxy(State(st): State<AppState>, UiUser(u): UiUser, headers: HeaderMap
 
 async fn domains(State(st): State<AppState>, UiUser(u): UiUser, headers: HeaderMap) -> Response {
     let names = app_names(&st).await;
-    let rows = st
-        .db
-        .list_domains(None)
+    let rows = access::domains(&st, &u, None)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -1410,6 +1454,9 @@ async fn certificates(
     UiUser(u): UiUser,
     headers: HeaderMap,
 ) -> Response {
+    if !u.is_admin() {
+        return forbidden(&u, "certificates", &headers);
+    }
     let certs = crate::tls::list_certificates(&st).await.unwrap_or_default();
     let names = crate::tls::status(&st).await.unwrap_or_default();
     let settings = crate::tls::get_settings(&st).await.ok();

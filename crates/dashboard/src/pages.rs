@@ -402,6 +402,7 @@ pub fn projects(ctx: &PageCtx, rows: Vec<ProjectRow>, can_write: bool) -> String
                 <thead><tr><th>"Name"</th><th>"Description"</th><th>"Applications"</th><th>"Created"</th><th></th></tr></thead>
                 <tbody>{rows.into_iter().map(|p| {
                     let del = format!("/projects/{}/delete", p.id);
+                    let members = format!("/projects/{}/members", p.id);
                     let filter = format!("/apps?project={}", p.id);
                     let c = csrf_v.clone();
                     view! {
@@ -410,7 +411,8 @@ pub fn projects(ctx: &PageCtx, rows: Vec<ProjectRow>, can_write: bool) -> String
                             <td class="muted">{p.description}</td>
                             <td>{p.apps}</td>
                             <td class="muted">{fmt_time(p.created_at)}</td>
-                            <td>{(can_write && p.apps == 0).then(|| view! {
+                            <td>{can_write.then(|| view! { <a href=members>"Members"</a> })}
+                            {(can_write && p.apps == 0).then(|| view! {
                                 <form class="inline" method="post" action=del>
                                     <input type="hidden" name="_csrf" value=c/>
                                     <button class="btn ghost small" type="submit">"Delete"</button>

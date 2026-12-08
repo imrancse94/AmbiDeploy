@@ -11,6 +11,7 @@ use ambideploy_core::routing::{RoutePolicy, normalize_path_prefix};
 use ambideploy_database::repo::{DomainSettings, NewApplication, NewDomain};
 use ambideploy_database::{Application, Deployment, Domain, Project};
 
+use crate::access;
 use crate::auth::AuthUser;
 use crate::engine::env_aad;
 use crate::error::{ApiError, ApiResult};
@@ -167,7 +168,7 @@ pub async fn create_project(
     u: &AuthUser,
     input: ProjectInput,
 ) -> ApiResult<Project> {
-    u.require_write()?;
+    u.require_admin()?;
     let name = input.name.trim();
     validate_resource_name(name)?;
     if input.description.len() > 200 {
@@ -360,11 +361,11 @@ async fn app_row(
 }
 
 pub async fn create_app(state: &AppState, u: &AuthUser, input: AppInput) -> ApiResult<Application> {
-    u.require_write()?;
     let project_id = input
         .project_id
         .clone()
         .ok_or_else(|| ApiError::BadRequest("project_id is required".into()))?;
+    u.require_write_on(&project_id)?;
     let name = input.name.clone().unwrap_or_default().trim().to_string();
     validate_resource_name(&name)?;
     state
@@ -385,6 +386,9 @@ pub async fn create_app(state: &AppState, u: &AuthUser, input: AppInput) -> ApiR
         )));
     }
     let row = app_row(state, &input, project_id, name).await?;
+    if !u.is_admin() && (row.registry_id.is_some() || row.git_credential_id.is_some()) {
+        return Err(ApiError::Forbidden);
+    }
     let app = state.db.create_application(&row).await?;
     if app.source_type != "image" {
         // Every buildable app gets a webhook secret up front.
@@ -398,24 +402,50 @@ pub async fn create_app(state: &AppState, u: &AuthUser, input: AppInput) -> ApiR
         .ok_or(ApiError::NotFound)
 }
 
+/// Shared credentials are assigned by administrators. A member may keep one
+/// on an application but not attach it or point it somewhere else.
+fn check_credential_use(old: &Application, new: &NewApplication) -> ApiResult<()> {
+    let host = |image: &Option<String>| {
+        image
+            .as_deref()
+            .and_then(|i| i.split_once('/'))
+            .map(|(h, _)| h.to_string())
+    };
+    let git_ok = new.git_credential_id.is_none()
+        || (new.git_credential_id == old.git_credential_id && new.git_url == old.git_url);
+    let registry_ok = new.registry_id.is_none()
+        || (new.registry_id == old.registry_id && host(&new.image) == host(&old.image));
+    if git_ok && registry_ok {
+        Ok(())
+    } else {
+        Err(ApiError::BadRequest(
+            "only an administrator can change where a shared credential is used".into(),
+        ))
+    }
+}
+
 pub async fn update_app(
     state: &AppState,
     u: &AuthUser,
     id: &str,
     input: AppInput,
 ) -> ApiResult<Application> {
-    u.require_write()?;
-    let existing = state
-        .db
-        .get_application(id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let existing = access::app_write(state, u, id).await?;
     if input.source_type != existing.source_type {
         return Err(ApiError::BadRequest(
             "the source type of an application cannot be changed; create a new application".into(),
         ));
     }
-    let row = app_row(state, &input, existing.project_id, existing.name).await?;
+    let row = app_row(
+        state,
+        &input,
+        existing.project_id.clone(),
+        existing.name.clone(),
+    )
+    .await?;
+    if !u.is_admin() {
+        check_credential_use(&existing, &row)?;
+    }
     let app = state.db.update_application(id, &row).await?;
     audit(state, u, "application.update", id).await;
     Ok(app)
@@ -437,12 +467,7 @@ pub async fn rotate_webhook_secret(
     u: &AuthUser,
     app_id: &str,
 ) -> ApiResult<String> {
-    u.require_write()?;
-    state
-        .db
-        .get_application(app_id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    access::app_write(state, u, app_id).await?;
     let s = rotate_webhook_secret_inner(state, app_id).await?;
     audit(state, u, "application.webhook_secret", app_id).await;
     Ok(s)
@@ -459,12 +484,7 @@ pub fn webhook_secret(state: &AppState, app: &Application) -> Option<String> {
 }
 
 pub async fn delete_app(state: &AppState, u: &AuthUser, id: &str) -> ApiResult<()> {
-    u.require_write()?;
-    let app = state
-        .db
-        .get_application(id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let app = access::app_write(state, u, id).await?;
     // Stop and remove only this app's labelled containers.
     let containers = state.worker.list(Some(&app.id)).await.map_err(|e| {
         ApiError::Unavailable(format!("cannot reach worker to remove containers: {e}"))
@@ -488,7 +508,7 @@ pub async fn set_env(
     app_id: &str,
     input: EnvInput,
 ) -> ApiResult<()> {
-    u.require_write()?;
+    access::app_write(state, u, app_id).await?;
     state
         .db
         .get_application(app_id)
@@ -510,7 +530,7 @@ pub async fn set_env(
 }
 
 pub async fn delete_env(state: &AppState, u: &AuthUser, app_id: &str, key: &str) -> ApiResult<()> {
-    u.require_write()?;
+    access::app_write(state, u, app_id).await?;
     state.db.delete_env_var(app_id, key).await?;
     audit(state, u, "env.delete", &format!("{app_id}:{key}")).await;
     Ok(())
@@ -542,18 +562,14 @@ pub async fn add_domain(
     app_id: &str,
     input: DomainInput,
 ) -> ApiResult<Domain> {
-    u.require_write()?;
-    state
-        .db
-        .get_application(app_id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    access::app_write(state, u, app_id).await?;
     if input.redirect_https && !input.ssl_enabled {
         return Err(ApiError::BadRequest(
             "redirect_https requires ssl_enabled".into(),
         ));
     }
     let pattern = HostPattern::parse(&input.domain)?;
+    access::check_domain_claim(state, u, &pattern.as_string()).await?;
     let path = normalize_path_prefix(&input.path_prefix)?;
     let d = state
         .db
@@ -621,8 +637,8 @@ pub async fn update_domain(
     id: &str,
     input: DomainUpdate,
 ) -> ApiResult<Domain> {
-    u.require_write()?;
-    let d = state.db.get_domain(id).await?.ok_or(ApiError::NotFound)?;
+    let (d, owner) = access::domain(state, u, id).await?;
+    u.require_write_on(&owner.project_id)?;
     let ssl = input.ssl_enabled.unwrap_or(d.ssl_enabled);
     // Turning HTTPS off also turns the redirect off.
     let redirect = input.redirect_https.unwrap_or(d.redirect_https && ssl);
@@ -685,8 +701,8 @@ pub async fn update_domain(
 }
 
 pub async fn delete_domain(state: &AppState, u: &AuthUser, id: &str) -> ApiResult<()> {
-    u.require_write()?;
-    let d = state.db.get_domain(id).await?.ok_or(ApiError::NotFound)?;
+    let (d, owner) = access::domain(state, u, id).await?;
+    u.require_write_on(&owner.project_id)?;
     state.db.delete_domain(id).await?;
     state.publish_routes().await?;
     audit(state, u, "domain.delete", &d.domain).await;
@@ -699,12 +715,7 @@ pub async fn deploy(
     app_id: &str,
     trigger: &str,
 ) -> ApiResult<Deployment> {
-    u.require_write()?;
-    let app = state
-        .db
-        .get_application(app_id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let app = access::app_write(state, u, app_id).await?;
     let d = enqueue_for_app(state, &app, trigger, Some(&u.user.id), None, None).await?;
     audit(state, u, "deployment.create", &d.id).await;
     Ok(d)
@@ -755,12 +766,8 @@ pub async fn rollback(
     u: &AuthUser,
     deployment_id: &str,
 ) -> ApiResult<Deployment> {
-    u.require_write()?;
-    let target = state
-        .db
-        .get_deployment(deployment_id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let (target, owner) = access::deployment(state, u, deployment_id).await?;
+    u.require_write_on(&owner.project_id)?;
     if target.status != "SUCCESS" {
         return Err(ApiError::BadRequest(
             "only successful deployments can be rolled back to".into(),
@@ -783,12 +790,8 @@ pub async fn rollback(
 }
 
 pub async fn cancel(state: &AppState, u: &AuthUser, deployment_id: &str) -> ApiResult<()> {
-    u.require_write()?;
-    let d = state
-        .db
-        .get_deployment(deployment_id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let (d, owner) = access::deployment(state, u, deployment_id).await?;
+    u.require_write_on(&owner.project_id)?;
     if ambideploy_core::model::DeploymentStatus::parse(&d.status).is_some_and(|s| s.is_terminal()) {
         return Err(ApiError::Conflict("deployment already finished".into()));
     }
@@ -991,12 +994,7 @@ pub async fn add_volume(
     app_id: &str,
     i: VolumeInput,
 ) -> ApiResult<ambideploy_database::AppVolume> {
-    u.require_write()?;
-    let app = state
-        .db
-        .get_application(app_id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let app = access::app_write(state, u, app_id).await?;
     if app.source_type == "compose" {
         return Err(ApiError::BadRequest(
             "Compose applications declare volumes in the Compose file".into(),
@@ -1019,7 +1017,7 @@ pub async fn delete_volume(
     app_id: &str,
     name: &str,
 ) -> ApiResult<()> {
-    u.require_write()?;
+    access::app_write(state, u, app_id).await?;
     state.db.delete_volume(app_id, name).await?;
     audit(state, u, "volume.detach", &format!("{app_id}:{name}")).await;
     Ok(())

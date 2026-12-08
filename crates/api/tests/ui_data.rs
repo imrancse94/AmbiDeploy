@@ -121,6 +121,7 @@ async fn database_and_backup_pages() {
     let (admin, csrf) = login(&st, "admin1", "admin").await;
     let (viewer, vcsrf) = login(&st, "viewer1", "viewer").await;
     let p = st.db.create_project("shop", "").await.unwrap();
+    join(&st, &p.id).await;
 
     let r = req(&st, "GET", "/databases", &admin, None).await;
     assert_eq!(r.status, StatusCode::OK);
@@ -239,4 +240,16 @@ async fn database_and_backup_pages() {
     )
     .await;
     assert!(st.db.get_database(&id).await.unwrap().is_some());
+}
+
+/// Developers and viewers only reach projects they belong to.
+async fn join(st: &AppState, project_id: &str) {
+    for u in st.db.list_users().await.unwrap() {
+        if matches!(u.role.as_str(), "developer" | "viewer") {
+            st.db
+                .set_project_member(project_id, &u.id, &u.role)
+                .await
+                .unwrap();
+        }
+    }
 }
