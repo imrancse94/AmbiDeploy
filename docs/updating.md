@@ -58,7 +58,7 @@ The signature and checksum checks are the same.
 
 ```toml
 [update]
-repository = "ambideploy/ambideploy"   # GitHub owner/name used for releases
+repository = "imrancse94/AmbiDeploy"   # GitHub owner/name used for releases
 public_keys = []                        # extra trusted Ed25519 keys (hex)
 ```
 
@@ -132,7 +132,7 @@ Choose the new version and recreate the services:
 
 ```bash
 docker compose exec core ambideploy backup -o /opt/ambideploy/backups/before-update.ambibak
-AMBIDEPLOY_IMAGE=ghcr.io/ambideploy/ambideploy:v0.2.0 docker compose up -d
+AMBIDEPLOY_IMAGE=ghcr.io/imrancse94/ambideploy:v0.2.0 docker compose up -d
 ```
 
 Keep `AMBIDEPLOY_IMAGE` in an `.env` file next to `compose.yml` so the

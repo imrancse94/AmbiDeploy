@@ -9,7 +9,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  IMAGE: ghcr.io/${{ github.repository }}
+  # Image names must be lowercase; the repository name is not.
+  IMAGE: ghcr.io/imrancse94/ambideploy
 
 jobs:
   build:

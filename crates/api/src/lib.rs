@@ -17,6 +17,7 @@ pub mod monitor;
 pub mod notifications;
 pub mod openapi;
 pub mod remote;
+pub mod remote_dashboard;
 pub mod service;
 pub mod state;
 pub mod tls;
@@ -188,6 +189,17 @@ pub async fn serve(opts: CoreOptions) -> anyhow_lite::Result<()> {
                 if let Err(e) = st.db.purge_expired().await {
                     tracing::warn!(error = %e, "purge failed");
                 }
+            }
+        });
+    }
+
+    if let Some(addr) = cfg.core.remote_listen {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        tracing::info!(%addr, "dashboard over HTTPS");
+        let (app, data) = (router(state.clone()), cfg.data_dir());
+        tokio::spawn(async move {
+            if let Err(e) = remote_dashboard::serve(app, listener, &data).await {
+                tracing::error!(error = %e, "HTTPS dashboard failed");
             }
         });
     }

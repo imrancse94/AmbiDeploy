@@ -16,7 +16,7 @@ Both run the built-in Pingora proxy on ports 80/443 and bind the dashboard to
 | CPU | amd64 or arm64 |
 | Memory | 1 GiB minimum (checked by the installer); 2 GiB or more recommended |
 | Disk | 5 GiB free on `/` minimum (checked by the installer) |
-| Ports | 80 and 443 free for the proxy; 8000 free on localhost |
+| Ports | 80 and 443 free for the proxy; 8443 free for the dashboard; 8000 free on localhost |
 | Docker | Docker Engine with the Compose v2 and Buildx plugins. The installer can install them (`--install-docker`) |
 | Git | `git` and `openssh-client`, for Git and Compose applications (installed with `--install-docker`) |
 
@@ -27,7 +27,7 @@ No Rust toolchain or compiler is needed on the server.
 ### One command
 
 ```bash
-cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/ambideploy/ambideploy/releases/download/v0.1.0; curl -fsSLO $U/ambideploy-linux-$A.tar.gz -fsSLO $U/checksums.sha256 && sha256sum --ignore-missing -c checksums.sha256 && tar xzf ambideploy-linux-$A.tar.gz && sudo ./ambideploy install --install-docker
+cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.1.0; curl -fsSLO $U/ambideploy-linux-$A.tar.gz -fsSLO $U/checksums.sha256 && sha256sum --ignore-missing -c checksums.sha256 && tar xzf ambideploy-linux-$A.tar.gz && sudo ./ambideploy install --install-docker
 ```
 
 Step by step, the same thing:
@@ -35,7 +35,7 @@ Step by step, the same thing:
 ```bash
 cd "$(mktemp -d)"
 A=$(dpkg --print-architecture)          # amd64 or arm64
-U=https://github.com/ambideploy/ambideploy/releases/download/v0.1.0
+U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.1.0
 curl -fsSLO "$U/ambideploy-linux-$A.tar.gz"
 curl -fsSLO "$U/checksums.sha256"
 sha256sum --ignore-missing -c checksums.sha256
@@ -50,7 +50,7 @@ Optionally verify the signed release manifest first (requires
 curl -fsSLO "$U/release-manifest.json" -fsSLO "$U/release-manifest.sig" -fsSLO "$U/release-manifest.pem"
 cosign verify-blob release-manifest.json \
   --signature release-manifest.sig --certificate release-manifest.pem \
-  --certificate-identity-regexp '^https://github.com/ambideploy/ambideploy/.github/workflows/release.yml@refs/tags/v' \
+  --certificate-identity-regexp '^https://github.com/imrancse94/AmbiDeploy/.github/workflows/release.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 grep "ambideploy-linux-$A.tar.gz" release-manifest.json    # compare with checksums.sha256
 ```
@@ -58,6 +58,31 @@ grep "ambideploy-linux-$A.tar.gz" release-manifest.json    # compare with checks
 A `.deb` is also published (`ambideploy-linux-<arch>.deb`). It installs only
 the binary to `/usr/bin/ambideploy`; run `sudo ambideploy install --install-docker`
 afterwards.
+
+### After it finishes
+
+The installer prints the dashboard address and the first login:
+
+```text
+  Dashboard:  https://203.0.113.10:8443
+  Certificate SHA-256: 3f0a…
+
+  Username:  admin
+  Password:  (random, shown only once)
+```
+
+Open the address, accept the browser warning after comparing the certificate
+fingerprint, sign in, and change the password under **Account** (you can turn
+on two-factor authentication there too). Allow TCP 8443 in your provider's
+firewall; the installer does not change firewalls.
+
+- `--domain deploy.example.com` also serves the dashboard on that domain
+  through the proxy with a Let's Encrypt certificate. Issuance against the
+  real CA has not been verified yet.
+- `--remote-port 9000` changes the port. `--local-only` keeps the dashboard on
+  127.0.0.1, reached through `ssh -L 8000:127.0.0.1:8000 user@server`.
+- An existing installation keeps its configuration. To add the HTTPS port,
+  set `remote_listen = "0.0.0.0:8443"` under `[core]` and restart.
 
 ### What the installer does
 
@@ -68,7 +93,7 @@ that a new binary takes effect.
 1. Detects the distribution and CPU architecture, and checks root, systemd, memory and disk.
 2. Detects Docker Engine, Compose v2 and BuildKit. With `--install-docker` it
    installs the missing ones from `download.docker.com`; without the flag it stops and explains.
-3. Checks that ports 80, 443 and 8000 are free. **It never stops or reconfigures
+3. Checks that ports 80, 443, 8000 and 8443 are free. **It never stops or reconfigures
    an existing web server.** If a port is taken, it stops and tells you what to do.
 4. Creates `/opt/ambideploy/{data,secrets,certs,backups,logs,proxy,bin,config}`.
    `data` and `backups` are readable only by the control-plane user.
@@ -81,36 +106,33 @@ that a new binary takes effect.
    and writes `/opt/ambideploy/config/ambideploy.toml` if none exists.
 8. Writes hardened systemd units (`ambideploy-worker`, `ambideploy-core`,
    `ambideploy-proxy`) and a tmpfiles rule for `/run/ambideploy`.
-9. Starts the services, waits for the health checks and prints a one-time
-   administrator setup link (valid 60 minutes).
+9. Starts the services, waits for the health checks, creates the `admin`
+   owner account if there is no account, and prints the address and password.
 
 ### Options
 
 | Option | Effect |
 |---|---|
 | `--install-docker` | Install Docker Engine, Compose and Buildx from Docker's official apt repository, and `git` and `openssh-client` from the distribution, if missing |
-| `--port 8000` | Dashboard port (always bound to 127.0.0.1) |
+| `--port 8000` | Local dashboard port (bound to 127.0.0.1) |
+| `--remote-port 8443` | HTTPS dashboard port for other machines |
+| `--local-only` | No dashboard access from other machines |
 | `--http-port 80` / `--https-port 443` | Proxy ports |
-| `--domain deploy.example.com` | Public hostname of this server. The proxy serves the webhook endpoints there with an automatic certificate, so GitHub and GitLab can trigger deployments. The dashboard stays private (see below) |
+| `--domain deploy.example.com` | Public hostname of this server. The proxy serves the dashboard and webhook endpoints there with an automatic certificate (with `--local-only`, webhooks only) |
 | `--external-proxy` | Do not run the built-in proxy |
 | `--dry-run` | Print every action without changing anything |
 | `--non-interactive` | Never prompt |
 | `--base-dir /opt/ambideploy` | Installation directory |
 
-### First login
+### Lost password
 
-Open the setup link printed at the end of the installation through an SSH tunnel:
-
-```bash
-ssh -L 8000:127.0.0.1:8000 you@your-server
-# then open the printed http://127.0.0.1:8000/setup?token=... link locally
-```
-
-If the link expired, create a new one (works only while no account exists):
+The first password is printed only once. If you lose it, run on the server:
 
 ```bash
-sudo ambideploy setup-token
+sudo ambideploy user reset-password admin
 ```
+
+This ends that user's sessions and deletes their API tokens.
 
 ### Users
 
@@ -263,7 +285,7 @@ Requires Docker Engine with Compose v2.23 or newer on a Linux host.
 
 ```bash
 mkdir ambideploy && cd ambideploy
-curl -fsSLO https://raw.githubusercontent.com/ambideploy/ambideploy/v0.1.0/compose.yml
+curl -fsSLO https://raw.githubusercontent.com/imrancse94/AmbiDeploy/v0.1.0/compose.yml
 docker compose up -d
 docker compose exec core ambideploy setup-token
 ```
@@ -282,7 +304,7 @@ private project network. It does this when the network is created, at startup,
 and whenever the proxy container restarts. Applications are never published on
 host ports.
 
-Pin the image with `AMBIDEPLOY_IMAGE=ghcr.io/ambideploy/ambideploy:v0.1.0` (the
+Pin the image with `AMBIDEPLOY_IMAGE=ghcr.io/imrancse94/ambideploy:v0.1.0` (the
 default in `compose.yml`) or with a digest. No mutable `latest` tag is published.
 Other variables: `AMBIDEPLOY_HTTP_PORT`, `AMBIDEPLOY_HTTPS_PORT`.
 

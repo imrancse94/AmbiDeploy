@@ -305,7 +305,7 @@ Last updated: 2026-12-07 (update, rollback, uninstall), version 0.1.0 (unrelease
 ## Tests
 
 `AMBIDEPLOY_DOCKER_TESTS=1 AMBIDEPLOY_NETWORK_TESTS=1 cargo test --workspace`
-passes all 180 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
+passes all 181 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
 `cargo deny check` also pass (2026-12-08). With `AMBIDEPLOY_DB_TEST_ENGINES=all`,
 the database test covers all six engines (last run for Phase 8).
 
@@ -326,6 +326,7 @@ the database test covers all six engines (last run for Phase 8).
 | api WebSocket streams (authorization, origin, revocation, limits) / OpenAPI matches router | 2 / 1 |
 | api notifications (permissions, URL rules, once-only delivery, signature, retry, page) | 3 |
 | api agents (join once, heartbeat, renewal, revocation, foreign certificates, deploy through an agent, allow list) | 4 |
+| api HTTPS dashboard (self-signed listener, secure cookie) | 1 |
 | database | 8 |
 | security (certificate parsing, backup file format, TOTP) | 15 |
 | dashboard | 3 |
@@ -480,3 +481,13 @@ the run was 17.3 MB.
   `core.public_dashboard = true`.
 - 2026-12-07: `cargo deny` now allows CDLA-Permissive-2.0 (Mozilla root CA
   data in `webpki-root-certs`, pulled in by the ACME client's verifier).
+
+## One-command install (2026-12-08)
+
+The installer now serves the dashboard on HTTPS :8443, creates the `admin`
+owner with a random password and prints both. Verified on a fresh Ubuntu
+24.04 arm64 VM with a locally built binary: install, HTTPS login from the
+host with the printed password, and a second run keeping the account.
+**Not verified:** AMD64, `--domain`, and the download command, which needs the
+repository public and a `v0.1.0` release (the release workflow has never run
+on GitHub).

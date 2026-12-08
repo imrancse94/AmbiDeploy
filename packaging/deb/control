@@ -4,7 +4,7 @@ Architecture: @ARCH@
 Maintainer: AmbiDeploy maintainers <maintainers@ambideploy.invalid>
 Section: admin
 Priority: optional
-Homepage: https://github.com/ambideploy/ambideploy
+Homepage: https://github.com/imrancse94/AmbiDeploy
 Recommends: docker-ce | docker.io
 Description: Self-hosted PaaS with a native Pingora reverse proxy
  AmbiDeploy deploys Docker applications behind its own Rust reverse proxy

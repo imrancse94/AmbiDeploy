@@ -15,12 +15,12 @@ The listener is off by default. On the AmbiDeploy server, add to
 
 ```toml
 [agents]
-listen = "0.0.0.0:8443"
+listen = "0.0.0.0:9443"
 host = "deploy.example.com"   # name or IP the agents use to reach this server
 ```
 
 Then run `sudo ambideploy restart`. With Docker Compose, set
-`AMBIDEPLOY_AGENTS_LISTEN=0.0.0.0:8443` and
+`AMBIDEPLOY_AGENTS_LISTEN=0.0.0.0:9443` and
 `AMBIDEPLOY_AGENTS_HOST=deploy.example.com` in `.env` and run
 `docker compose up -d`.
 

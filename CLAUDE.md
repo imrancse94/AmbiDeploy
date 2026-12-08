@@ -1402,7 +1402,7 @@ Working notes:
 - Local stack: `cargo run --bin ambideploy -- dev` (dashboard :8000, proxy :8080, data in `./dev-data`).
 - Docker tests: `AMBIDEPLOY_DOCKER_TESTS=1 cargo test --workspace`. They create only `io.ambideploy.managed=true` resources and clean up.
 - Disposable Linux install test: `orb create ubuntu:noble <name>`, copy the Linux binary out of the Docker image, run `sudo ./ambideploy install --install-docker` in the VM, then `orb delete <name>`.
-- Release URLs use `github.com/ambideploy/ambideploy` (the `repository` field in `Cargo.toml`). Change them together if the repository moves.
+- Release URLs use `github.com/imrancse94/AmbiDeploy` (the `repository` field in `Cargo.toml`) and images `ghcr.io/imrancse94/ambideploy` (lowercase). Change them together if the repository moves. Owner decision (2026-12-08): the repository will be made public, and the installer serves the dashboard on HTTPS :8443 by default (`--local-only` turns that off; this replaces "bind to localhost" in section 23).
 - TLS: ACME runs in core (`crates/api/src/tls.rs`, protocol in `crates/acme`); the proxy gets certificates and HTTP-01 answers via `/internal/v1/tls` on the routes socket and selects by SNI (`crates/proxy/src/tls.rs`). rustls uses ring (Pingora's provider); `ring::default_provider` is deprecated in rustls 0.23.48 and allowed explicitly.
 - `ambideploy dev` uses Let's Encrypt staging; set `AMBIDEPLOY_ACME_ENABLED=false` for local tests with domains you don't control.
 - Builds and Compose run the `git` and `docker` CLIs from the worker (`crates/worker/src/build.rs`, `compose.rs`) with argument arrays, cleared env and a per-build HOME/DOCKER_CONFIG under `<base>/worker`. Git clone tests need `AMBIDEPLOY_NETWORK_TESTS=1`.

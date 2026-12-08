@@ -56,6 +56,12 @@ enum Cmd {
         /// Public domain for the dashboard
         #[arg(long)]
         domain: Option<String>,
+        /// HTTPS port of the dashboard for other machines
+        #[arg(long, default_value_t = 8443)]
+        remote_port: u16,
+        /// Keep the dashboard reachable only from this machine
+        #[arg(long)]
+        local_only: bool,
         /// Do not run the built-in Pingora proxy (use an existing reverse proxy)
         #[arg(long)]
         external_proxy: bool,
@@ -269,6 +275,12 @@ enum AgentCmd {
 
 #[derive(Subcommand)]
 enum UserCmd {
+    /// Give a user a new random password and end their sessions and tokens
+    ResetPassword {
+        username: String,
+        #[arg(long, env = "AMBIDEPLOY_CONFIG")]
+        config: Option<PathBuf>,
+    },
     /// Turn off two-factor authentication for someone who lost their device
     Disable2fa {
         username: String,
@@ -378,6 +390,43 @@ fn disable_2fa(cfg: &Config, username: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
         println!("Two-factor authentication is off for {}.", user.username);
         Ok(())
+    })
+}
+
+/// Returns the new password.
+fn reset_password(cfg: &Config, username: &str) -> Result<String, String> {
+    let path = cfg.database_path();
+    if !path.exists() {
+        return Err(format!("no database at {}", path.display()));
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let db = ambideploy_database::Db::open(&path)
+            .await
+            .map_err(|e| e.to_string())?;
+        let user = db
+            .get_user_by_username(username)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no user named {username}"))?;
+        let password = ambideploy_security::random_token(15);
+        let hash = ambideploy_security::hash_password(&password).map_err(|e| e.to_string())?;
+        db.set_password(&user.id, &hash, "", true)
+            .await
+            .map_err(|e| e.to_string())?;
+        db.audit(
+            None,
+            "auth.password_reset_cli",
+            Some(&user.username),
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(password)
     })
 }
 
@@ -678,6 +727,13 @@ fn main() -> ExitCode {
             )
         }),
         Cmd::User {
+            cmd: UserCmd::ResetPassword { username, config },
+        } => Config::load(config.as_deref()).and_then(|c| {
+            let password = reset_password(&c, &username)?;
+            println!("New password for {username} (shown only now): {password}");
+            Ok(())
+        }),
+        Cmd::User {
             cmd: UserCmd::Disable2fa { username, config },
         } => Config::load(config.as_deref()).and_then(|c| disable_2fa(&c, &username)),
         Cmd::Agent { cmd } => agent(cmd),
@@ -707,6 +763,8 @@ fn main() -> ExitCode {
             http_port,
             https_port,
             domain,
+            remote_port,
+            local_only,
             external_proxy,
             dry_run,
             non_interactive,
@@ -717,6 +775,8 @@ fn main() -> ExitCode {
             http_port,
             https_port,
             domain,
+            remote_port,
+            local_only,
             external_proxy,
             dry_run,
             non_interactive,
@@ -930,6 +990,14 @@ mod user_tests {
         rt.block_on(async {
             let u = db.get_user_by_username("alice").await.unwrap().unwrap();
             assert!(u.totp_secret_enc.is_none());
+        });
+        let password = reset_password(&cfg, "alice").unwrap();
+        rt.block_on(async {
+            let u = db.get_user_by_username("alice").await.unwrap().unwrap();
+            assert!(ambideploy_security::verify_password(
+                &password,
+                &u.password_hash
+            ));
         });
         let _ = std::fs::remove_dir_all(&base);
     }

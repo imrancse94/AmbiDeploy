@@ -333,6 +333,14 @@ AmbiDeploy defends against:
 
   They are tracked for replacement as upstream releases allow.
 
+## Dashboard access
+
+The native installer serves the dashboard on `0.0.0.0:8443` over HTTPS with a
+self-signed certificate, so it is reachable from the internet. Login is rate
+limited; turn on two-factor authentication, and restrict the port to your own
+addresses if you can. `--local-only` turns this off. The first password is
+random and printed once to the terminal.
+
 ## Remote agents
 
 - The agent listener is off unless configured. It has three endpoints; only

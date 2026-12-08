@@ -17,7 +17,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
-repository = "https://github.com/ambideploy/ambideploy"
+repository = "https://github.com/imrancse94/AmbiDeploy"
 publish = false
 
 [workspace.dependencies]
@@ -36,7 +36,7 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "fs"
 axum = { version = "0.8.9", features = ["macros", "ws"] }
 tower = { version = "0.5", features = ["util", "limit", "timeout"] }
 hyper = { version = "1", features = ["client", "server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1", "service"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1", "service", "server"] }
 http-body-util = "0.1"
 pingora = { version = "=0.9.1", default-features = false, features = ["rustls", "proxy", "lb", "connection_filter"] }
 async-trait = "0.1"

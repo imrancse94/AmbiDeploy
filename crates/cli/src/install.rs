@@ -18,6 +18,9 @@ pub struct InstallOptions {
     pub http_port: u16,
     pub https_port: u16,
     pub domain: Option<String>,
+    /// Port of the HTTPS dashboard for other machines.
+    pub remote_port: u16,
+    pub local_only: bool,
     pub external_proxy: bool,
     pub dry_run: bool,
     pub non_interactive: bool,
@@ -217,6 +220,12 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
     if !port_free(o.port) && !Path::new("/etc/systemd/system/ambideploy-core.service").exists() {
         busy.push(o.port);
     }
+    if !o.local_only
+        && !port_free(o.remote_port)
+        && !Path::new("/etc/systemd/system/ambideploy-core.service").exists()
+    {
+        busy.push(o.remote_port);
+    }
     let reinstall = Path::new("/etc/systemd/system/ambideploy-proxy.service").exists();
     if !o.external_proxy && !reinstall {
         for port in [o.http_port, o.https_port] {
@@ -227,7 +236,7 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
     }
     if !busy.is_empty() {
         return Err(format!(
-            "port(s) {busy:?} are in use. AmbiDeploy never stops existing services. Free the ports, choose others (--http-port/--https-port/--port) or use --external-proxy"
+            "port(s) {busy:?} are in use. AmbiDeploy never stops existing services. Free the ports, choose others (--http-port/--https-port/--port/--remote-port) or use --external-proxy"
         ));
     }
 
@@ -248,8 +257,12 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
         .map_err(|e| format!("{e}"))?;
     cfg.proxy.enabled = !o.external_proxy;
     cfg.core.public_url = o.domain.as_ref().map(|d| format!("https://{d}"));
-    // The proxy serves the webhook endpoints (not the dashboard) on --domain.
+    // With --domain the proxy also serves the dashboard there.
     cfg.core.public_domain = o.domain.clone();
+    cfg.core.public_dashboard = o.domain.is_some() && !o.local_only;
+    if !o.local_only {
+        cfg.core.remote_listen = Some(std::net::SocketAddr::from(([0, 0, 0, 0], o.remote_port)));
+    }
     for d in [
         cfg.data_dir(),
         cfg.secrets_dir(),
@@ -468,9 +481,9 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
         });
         println!("     proxy listening on :{}: {proxy_up}", o.http_port);
     }
-    // the DB file now exists and is owned by the core user; setup token is written as root then re-owned
-    // 20. setup token
-    let url = crate::setup_token_url(&cfg)?;
+    // 20. first administrator. The database is written as root, then
+    // everything in the data directory goes back to the control plane.
+    let admin = create_first_admin(&cfg)?;
     p.run(
         "chown",
         &[
@@ -481,22 +494,77 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
     )?;
 
     // 21. result
-    println!("\nAmbiDeploy is installed.");
-    println!(
-        "  Dashboard (bound to localhost): http://{}",
-        cfg.core.listen
-    );
-    println!(
-        "  Open it through an SSH tunnel:  ssh -L {0}:127.0.0.1:{0} <user>@<server>",
-        o.port
-    );
-    if let Some(u) = url {
-        println!("  Create the administrator (link valid 60 minutes):\n    {u}");
+    println!("\nAmbiDeploy is installed.\n");
+    print_access(&cfg, o.port);
+    match admin {
+        Some(password) => {
+            println!("\n  Username:  {FIRST_ADMIN}\n  Password:  {password}");
+            println!("\n  The password is shown only now. Change it under Account.");
+        }
+        None => println!("\n  Accounts already exist; sign in with yours."),
     }
     if o.non_interactive {
         println!("  (non-interactive mode)");
     }
     Ok(())
+}
+
+const FIRST_ADMIN: &str = "admin";
+
+/// Create the owner account with a random password, if there is no account.
+fn create_first_admin(cfg: &Config) -> Result<Option<String>, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let db = ambideploy_database::Db::open(&cfg.database_path())
+            .await
+            .map_err(|e| e.to_string())?;
+        if db.count_users().await.map_err(|e| e.to_string())? > 0 {
+            return Ok(None);
+        }
+        let password = ambideploy_security::random_token(15);
+        let hash = ambideploy_security::hash_password(&password).map_err(|e| e.to_string())?;
+        db.create_user(FIRST_ADMIN, &hash, "owner")
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Some(password))
+    })
+}
+
+fn print_access(cfg: &Config, local_port: u16) {
+    if cfg.core.public_dashboard
+        && let Some(d) = &cfg.core.public_domain
+    {
+        println!("  Dashboard:  https://{d}   (needs DNS pointing here for its certificate)");
+    }
+    let Some(remote) = cfg.core.remote_listen else {
+        println!(
+            "  Dashboard (this machine only): http://{}",
+            cfg.core.listen
+        );
+        println!(
+            "  From your computer: ssh -L {local_port}:127.0.0.1:{local_port} <user>@<server>"
+        );
+        return;
+    };
+    let ip = ambideploy_api::remote_dashboard::primary_ip()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "<server-ip>".into());
+    println!("  Dashboard:  https://{ip}:{}", remote.port());
+    println!("  Behind NAT, use the server's public IP. Open the port in your firewall.");
+    println!("  The browser warns because the certificate is self-signed.");
+    let file = cfg
+        .data_dir()
+        .join(ambideploy_api::remote_dashboard::IDENTITY_FILE);
+    let print = std::fs::read_to_string(file).ok().and_then(|pem| {
+        let cert = &pem[pem.find("-----BEGIN CERTIFICATE")?..];
+        ambideploy_security::pki::fingerprint(cert).ok()
+    });
+    if let Some(f) = print {
+        println!("  Certificate SHA-256: {f}");
+    }
 }
 
 fn install_docker(p: &Plan, distro: &str) -> Result<(), String> {

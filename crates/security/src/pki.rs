@@ -91,6 +91,18 @@ pub fn sign_agent(
         .pem())
 }
 
+/// A certificate nothing else vouches for, for the dashboard's own listener.
+pub fn self_signed(names: Vec<String>) -> Result<KeyAndCert, SecurityError> {
+    let mut p = params("AmbiDeploy dashboard", names, CA_DAYS)?;
+    p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let key = KeyPair::generate().map_err(fail)?;
+    let cert = p.self_signed(&key).map_err(fail)?;
+    Ok(KeyAndCert {
+        cert_pem: cert.pem(),
+        key_pem: key.serialize_pem(),
+    })
+}
+
 /// A new agent key and the signing request for it: `(key_pem, csr_pem)`.
 pub fn agent_request() -> Result<(String, String), SecurityError> {
     let key = KeyPair::generate().map_err(fail)?;

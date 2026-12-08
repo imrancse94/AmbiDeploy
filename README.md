@@ -34,20 +34,18 @@ Rust, with its own reverse proxy built on [Cloudflare Pingora](https://github.co
 On Ubuntu 22.04/24.04 or Debian 12 (amd64 or arm64), as a user with sudo:
 
 ```bash
-cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/ambideploy/ambideploy/releases/download/v0.1.0; curl -fsSLO $U/ambideploy-linux-$A.tar.gz -fsSLO $U/checksums.sha256 && sha256sum --ignore-missing -c checksums.sha256 && tar xzf ambideploy-linux-$A.tar.gz && sudo ./ambideploy install --install-docker
+cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.1.0; curl -fsSLO $U/ambideploy-linux-$A.tar.gz -fsSLO $U/checksums.sha256 && sha256sum --ignore-missing -c checksums.sha256 && tar xzf ambideploy-linux-$A.tar.gz && sudo ./ambideploy install --install-docker
 ```
 
 This downloads the binary, verifies its checksum and runs the Rust installer,
 which installs Docker Engine from Docker's official repository if missing,
-creates system users and systemd services, starts everything and prints a
-one-time link for creating the administrator account. Details, options and the
-Docker Compose alternative: [INSTALL.md](INSTALL.md).
+creates system users and systemd services, starts everything and prints the
+dashboard address (`https://<server-ip>:8443`, self-signed certificate) with
+the username `admin` and a random password. Change it under **Account**.
+Details, options and the Docker Compose alternative: [INSTALL.md](INSTALL.md).
 
-The dashboard listens on `127.0.0.1:8000` only. Reach it through an SSH tunnel:
-
-```bash
-ssh -L 8000:127.0.0.1:8000 you@your-server
-```
+The command downloads from this repository's releases, so it works once the
+repository is public and version `v0.1.0` has been released.
 
 ## Deploy an application
 

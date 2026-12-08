@@ -39,7 +39,7 @@ pub struct Config {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentsConfig {
-    /// Where the control plane listens, e.g. `0.0.0.0:8443`.
+    /// Where the control plane listens, e.g. `0.0.0.0:9443`.
     #[serde(default)]
     pub listen: Option<SocketAddr>,
     /// DNS name or IP address agents use to reach this server.
@@ -61,7 +61,7 @@ pub struct UpdateConfig {
     pub public_keys: Vec<String>,
 }
 
-pub const DEFAULT_UPDATE_REPOSITORY: &str = "ambideploy/ambideploy";
+pub const DEFAULT_UPDATE_REPOSITORY: &str = "imrancse94/AmbiDeploy";
 
 fn default_update_repository() -> String {
     DEFAULT_UPDATE_REPOSITORY.into()
@@ -145,6 +145,10 @@ pub struct CoreConfig {
     /// Off by default: reach the dashboard through an SSH tunnel.
     #[serde(default)]
     pub public_dashboard: bool,
+    /// Also serve the dashboard over HTTPS (self-signed) on this address,
+    /// e.g. `0.0.0.0:8443`, for browsers on other machines.
+    #[serde(default)]
+    pub remote_listen: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -375,6 +379,7 @@ impl Default for CoreConfig {
             session_hours: default_session_hours(),
             public_domain: None,
             public_dashboard: false,
+            remote_listen: None,
         }
     }
 }
