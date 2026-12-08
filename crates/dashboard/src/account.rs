@@ -1,13 +1,81 @@
-//! Account page: two-factor authentication.
+//! Account page: two-factor authentication and API tokens.
 
 use leptos::prelude::*;
 use qrcodegen::{QrCode, QrCodeEcc};
 
-use crate::{PageCtx, layout};
+use crate::{PageCtx, fmt_time, layout};
 
 pub struct Enrollment {
     pub uri: String,
     pub secret: String,
+}
+
+pub struct TokenRow {
+    pub id: String,
+    pub username: String,
+    pub name: String,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+    pub last_used_at: Option<i64>,
+}
+
+fn tokens_card(csrf: &str, rows: Vec<TokenRow>) -> impl IntoView + use<> {
+    let when = |t: Option<i64>| t.map(fmt_time).unwrap_or_else(|| "never".into());
+    let list = rows
+        .into_iter()
+        .map(|t| {
+            let action = format!("/account/tokens/{}/revoke", t.id);
+            let csrf = csrf.to_string();
+            view! {
+                <tr>
+                    <td>{t.name}</td>
+                    <td>{t.username}</td>
+                    <td>{fmt_time(t.created_at)}</td>
+                    <td>{when(t.last_used_at)}</td>
+                    <td>{when(t.expires_at)}</td>
+                    <td>
+                        <form method="post" action=action>
+                            <input type="hidden" name="_csrf" value=csrf/>
+                            <button class="btn danger small" type="submit">"Revoke"</button>
+                        </form>
+                    </td>
+                </tr>
+            }
+        })
+        .collect_view();
+    let csrf = csrf.to_string();
+    view! {
+        <div class="card">
+            <h2>"API tokens"</h2>
+            <p class="muted">"A token has your role and is not asked for a two-factor code."</p>
+            <table>
+                <thead><tr><th>"Name"</th><th>"User"</th><th>"Created"</th><th>"Last used"</th><th>"Expires"</th><th></th></tr></thead>
+                <tbody>{list}</tbody>
+            </table>
+            <form method="post" action="/account/tokens">
+                <input type="hidden" name="_csrf" value=csrf/>
+                <div class="field"><label>"Name"</label><input name="name" maxlength="64" required/></div>
+                <div class="field"><label>"Expires after days (empty: never)"</label><input name="days" type="number" min="1" max="3650"/></div>
+                <button class="btn" type="submit">"Create token"</button>
+            </form>
+        </div>
+    }
+}
+
+/// The only time a new token is visible.
+pub fn new_token(ctx: &PageCtx, token: String) -> String {
+    layout(
+        ctx,
+        "New API token",
+        view! {
+            <div class="card">
+                <h2>"Copy it now"</h2>
+                <p>"It is not shown again."</p>
+                <p><code>{token}</code></p>
+                <p><a href="/account">"Back to account"</a></p>
+            </div>
+        },
+    )
 }
 
 pub enum TwoFactorVm {
@@ -46,7 +114,8 @@ fn code_field(label: &'static str) -> impl IntoView {
     view! { <div class="field"><label>{label}</label><input name="code" autocomplete="one-time-code" required/></div> }
 }
 
-pub fn account(ctx: &PageCtx, vm: TwoFactorVm) -> String {
+pub fn account(ctx: &PageCtx, vm: TwoFactorVm, tokens: Vec<TokenRow>) -> String {
+    let tokens = tokens_card(&ctx.csrf, tokens);
     let csrf = ctx.csrf.clone();
     let hidden = move || view! { <input type="hidden" name="_csrf" value=csrf.clone()/> };
     let body = match vm {
@@ -107,7 +176,7 @@ pub fn account(ctx: &PageCtx, vm: TwoFactorVm) -> String {
         }
         .into_any(),
     };
-    layout(ctx, "Account", body)
+    layout(ctx, "Account", view! { {body} {tokens} })
 }
 
 pub fn recovery_codes(ctx: &PageCtx, codes: Vec<String>) -> String {

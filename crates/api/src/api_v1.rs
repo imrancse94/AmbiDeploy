@@ -13,6 +13,7 @@ use crate::auth::{self, ApiUser, ClientIp};
 use crate::error::{ApiError, ApiResult};
 use crate::service::{self, AppInput, DomainInput, DomainUpdate, EnvInput, ProjectInput};
 use crate::state::AppState;
+use crate::tokens;
 
 fn ok<T: Serialize>(v: T) -> Json<Value> {
     Json(json!({ "data": v }))
@@ -109,40 +110,23 @@ async fn create_token(
     ApiUser(u): ApiUser,
     Json(i): Json<TokenInput>,
 ) -> ApiResult<Json<Value>> {
-    let name = i.name.trim();
-    if name.is_empty() || name.len() > 64 {
-        return Err(ApiError::BadRequest(
-            "token name must be 1-64 characters".into(),
-        ));
-    }
-    let token = format!("ambi_{}", ambideploy_security::random_token(32));
-    let expires = i
-        .expires_in_days
-        .filter(|d| *d > 0)
-        .map(|d| ambideploy_database::now() + d.min(3650) * 86400);
-    let id = st
-        .db
-        .create_api_token(
-            &u.user.id,
-            name,
-            &ambideploy_security::sha256_hex(token.as_bytes()),
-            expires,
-        )
-        .await?;
-    let _ = st
-        .db
-        .audit(
-            Some(&u.user.id),
-            "token.create",
-            Some(&id),
-            u.ip_string().as_deref(),
-            None,
-        )
-        .await;
-    // Shown once; only the hash is stored.
+    let t = tokens::create(&st, &u, &i.name, i.expires_in_days).await?;
     Ok(ok(
-        json!({ "id": id, "token": token, "expires_at": expires }),
+        json!({ "id": t.id, "token": t.token, "expires_at": t.expires_at }),
     ))
+}
+
+async fn list_tokens(State(st): State<AppState>, ApiUser(u): ApiUser) -> ApiResult<Json<Value>> {
+    Ok(ok(tokens::list(&st, &u).await?))
+}
+
+async fn revoke_token(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    tokens::revoke(&st, &u, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_projects(State(st): State<AppState>, ApiUser(_): ApiUser) -> ApiResult<Json<Value>> {
@@ -878,7 +862,8 @@ pub fn router() -> Router<AppState> {
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))
-        .route("/tokens", post(create_token))
+        .route("/tokens", get(list_tokens).post(create_token))
+        .route("/tokens/{id}", delete(revoke_token))
         .route("/projects", get(list_projects).post(create_project))
         .route("/projects/{id}", delete(delete_project))
         .route("/applications", get(list_apps).post(create_app))

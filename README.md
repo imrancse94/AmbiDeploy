@@ -72,16 +72,10 @@ for DNS-01. See **SSL Certificates** in the dashboard and
 [INSTALL.md](INSTALL.md#https-certificates). Requesting certificates accepts
 the CA's subscriber agreement.
 
-Or with the CLI and an API token. Tokens are created through the API with a
-logged-in session (a dashboard page for them is pending):
+Or with the CLI and an API token. Create one under **Account** in the
+dashboard; it is shown once and can be revoked there.
 
 ```bash
-# log in, then create a token (the CSRF token comes from the login response)
-curl -c jar -H 'content-type: application/json' \
-  -d '{"username":"admin","password":"..."}' http://127.0.0.1:8000/api/v1/auth/login
-curl -b jar -H 'x-csrf-token: <csrf_token>' -H 'content-type: application/json' \
-  -d '{"name":"cli"}' http://127.0.0.1:8000/api/v1/tokens
-
 export AMBIDEPLOY_TOKEN=ambi_...
 ambideploy app list
 ambideploy app deploy <app-id>

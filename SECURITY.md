@@ -87,7 +87,9 @@ AmbiDeploy defends against:
   per-session CSRF token (header or form field). An `Origin`/`Referer` check
   also rejects cross-site requests.
 - API tokens (`ambi_…`) are stored as SHA-256 and shown once. They work only
-  on `/api/v1`, not for dashboard sessions.
+  on `/api/v1`, not for dashboard sessions. They can be listed and revoked
+  (administrators: everyone's), and creating one needs a signed-in session,
+  not another token.
 - Roles: `owner`, `admin`, `developer`, `viewer`. Developers can deploy and
   change applications; viewers are read-only. The audit log is admin-only.
 
@@ -294,8 +296,7 @@ AmbiDeploy defends against:
   (`ambideploy backup --passphrase-file`) or a copy of the key offline.
 - **Application volumes are not backed up**, only managed databases and the
   control plane.
-- **Two-factor authentication cannot be made mandatory**, and API tokens
-  cannot be listed or revoked yet.
+- **Two-factor authentication cannot be made mandatory.**
 - **Project-level permissions** are not enforced yet; roles apply globally.
 - **Dependency advisories.** `cargo audit` reports no vulnerabilities. It
   reports five *unmaintained* crates, all pulled in by Pingora or Leptos:

@@ -1,18 +1,19 @@
-//! The signed-in user's own account page: two-factor authentication.
+//! The account page: two-factor authentication and API tokens.
 
 use axum::Form;
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 
-use ambideploy_dashboard::account::{self, Enrollment, TwoFactorVm};
+use ambideploy_dashboard::account::{self, Enrollment, TokenRow, TwoFactorVm};
 
 use crate::auth::{AuthUser, UiUser};
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::tokens;
 use crate::two_factor;
 use crate::ui::{CsrfOnly, ctx, done, page, redirect_with};
 
@@ -23,10 +24,73 @@ async fn show(State(st): State<AppState>, UiUser(u): UiUser, headers: HeaderMap)
         Ok(vm) => vm,
         Err(e) => return e.into_response(),
     };
+    let rows = match tokens::list(&st, &u).await {
+        Ok(list) => list
+            .into_iter()
+            .map(|t| TokenRow {
+                id: t.id,
+                username: t.username,
+                name: t.name,
+                created_at: t.created_at,
+                expires_at: t.expires_at,
+                last_used_at: t.last_used_at,
+            })
+            .collect(),
+        Err(e) => return e.into_response(),
+    };
     page(
-        account::account(&ctx(&u, "account", &headers), vm),
+        account::account(&ctx(&u, "account", &headers), vm, rows),
         &headers,
     )
+}
+
+#[derive(Deserialize)]
+struct NewToken {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    name: String,
+    #[serde(default)]
+    days: String,
+}
+
+async fn create_token(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    headers: HeaderMap,
+    Form(f): Form<NewToken>,
+) -> Response {
+    if u.check_csrf(&f.csrf).is_err() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let days = match f.days.trim() {
+        "" => None,
+        d => match d.parse::<i64>() {
+            Ok(d) if d > 0 => Some(d),
+            _ => return redirect_with(ACCOUNT, false, "Days must be a positive number."),
+        },
+    };
+    match tokens::create(&st, &u, &f.name, days).await {
+        Ok(t) => page(
+            account::new_token(&ctx(&u, "account", &headers), t.token),
+            &headers,
+        ),
+        Err(e) => redirect_with(ACCOUNT, false, &e.to_string()),
+    }
+}
+
+async fn revoke_token(
+    State(st): State<AppState>,
+    UiUser(u): UiUser,
+    Path(id): Path<String>,
+    Form(f): Form<CsrfOnly>,
+) -> Response {
+    let res = async {
+        u.check_csrf(&f.csrf)?;
+        tokens::revoke(&st, &u, &id).await?;
+        Ok("Token revoked.".to_string())
+    }
+    .await;
+    done(ACCOUNT, res)
 }
 
 async fn view_model(st: &AppState, u: &AuthUser) -> Result<TwoFactorVm, ApiError> {
@@ -131,6 +195,8 @@ async fn disable(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(ACCOUNT, get(show))
+        .route("/account/tokens", post(create_token))
+        .route("/account/tokens/{id}/revoke", post(revoke_token))
         .route("/account/2fa/start", post(start))
         .route("/account/2fa/cancel", post(cancel))
         .route("/account/2fa/enable", post(enable))
