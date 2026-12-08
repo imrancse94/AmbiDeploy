@@ -10,7 +10,7 @@ Rust, with its own reverse proxy built on [Cloudflare Pingora](https://github.co
 - Small footprint: about 32 MB RSS for all three services when idle (measured; see
   [PROGRESS.md](PROGRESS.md#benchmarks)).
 
-> **Status: early (v0.1.0).** These work and are tested:
+> **Status: early (v0.2.0).** These work and are tested:
 >
 > - deployments from Docker images, Git repositories (Dockerfile builds),
 >   pasted Dockerfiles and Docker Compose
@@ -35,7 +35,7 @@ Rust, with its own reverse proxy built on [Cloudflare Pingora](https://github.co
 On Ubuntu 22.04/24.04 or Debian 12 (amd64 or arm64), as a user with sudo:
 
 ```bash
-cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.1.0; curl -fsSLO $U/ambideploy-linux-$A.tar.gz -fsSLO $U/checksums.sha256 && sha256sum --ignore-missing -c checksums.sha256 && tar xzf ambideploy-linux-$A.tar.gz && sudo ./ambideploy install --install-docker
+cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.2.0; curl -fsSLO $U/ambideploy-linux-$A.tar.gz -fsSLO $U/checksums.sha256 && sha256sum --ignore-missing -c checksums.sha256 && tar xzf ambideploy-linux-$A.tar.gz && sudo ./ambideploy install --install-docker
 ```
 
 This downloads the binary, verifies its checksum and runs the Rust installer,

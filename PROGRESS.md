@@ -4,7 +4,7 @@ Status of AmbiDeploy against the phases in [CLAUDE.md](CLAUDE.md). This file
 is updated at every checkpoint. **Nothing is listed as done unless it is
 implemented and was exercised by tests or by a recorded manual run.**
 
-Last updated: 2026-12-07 (update, rollback, uninstall), version 0.1.0 (unreleased).
+Last updated: 2026-12-08 (multi-server, one-command install), version 0.2.0.
 
 ## Phase status
 
