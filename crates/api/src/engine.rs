@@ -137,7 +137,9 @@ async fn recover(state: &AppState) -> Result<(), ambideploy_database::DbError> {
             if app.as_ref().is_some_and(|a| a.source_type == "compose") {
                 let _ = state.db.set_containers_state(&dep.id, "removed").await;
             } else {
-                remove_containers(state, &dep.id).await;
+                if let Some(app) = &app {
+                    remove_containers(state, app, &dep.id).await;
+                }
             }
             let _ = state
                 .db
@@ -206,7 +208,7 @@ async fn execute(state: &AppState, job: DeploymentJob) {
     };
 
     // Worker availability: retry with exponential backoff before starting.
-    if let Err(e) = state.worker.system().await {
+    if let Err(e) = state.worker_for(&app).system().await {
         if e.is_unreachable() && job.attempts < MAX_WORKER_RETRIES {
             let delay = 5 * (1i64 << job.attempts.clamp(0, 6));
             let _ = state
@@ -290,7 +292,7 @@ async fn execute(state: &AppState, job: DeploymentJob) {
                 let _ = state.db.set_containers_state(&dep.id, "removed").await;
             } else {
                 ctx.log("removing containers of this deployment").await;
-                remove_containers(state, &dep.id).await;
+                remove_containers(state, &app, &dep.id).await;
             }
             let _ = state
                 .db
@@ -365,7 +367,7 @@ async fn pipeline(ctx: &mut Ctx<'_>, app: &Application) -> Result<(), Outcome> {
                 .await;
         }
         let pulled = state
-            .worker
+            .worker_for(app)
             .pull(&PullRequest {
                 image: ctx.dep.image.clone(),
                 auth,
@@ -409,7 +411,7 @@ async fn pipeline(ctx: &mut Ctx<'_>, app: &Application) -> Result<(), Outcome> {
             restart_policy: app.restart_policy.clone(),
             volumes: volumes.clone(),
         };
-        let r = state.worker.run(&req).await?;
+        let r = state.worker_for(app).run(&req).await?;
         ctx.log(format!(
             "started {} at {}:{}",
             r.container_name, r.upstream_host, r.upstream_port
@@ -437,7 +439,7 @@ async fn pipeline(ctx: &mut Ctx<'_>, app: &Application) -> Result<(), Outcome> {
         let addr: SocketAddr = format!("{}:{}", r.upstream_host, r.upstream_port)
             .parse()
             .map_err(|_| Outcome::Failed("invalid upstream address from worker".into()))?;
-        wait_healthy(ctx, &r.container_id, addr, path.as_deref()).await?;
+        wait_healthy(ctx, app, &r.container_id, addr, path.as_deref()).await?;
         ctx.log(format!("{} is healthy", r.container_name)).await;
     }
 
@@ -683,7 +685,7 @@ async fn compose_pipeline(
         .health_check_path
         .clone()
         .filter(|p| !p.trim().is_empty());
-    wait_healthy(ctx, &r.container_id, addr, path.as_deref()).await?;
+    wait_healthy(ctx, app, &r.container_id, addr, path.as_deref()).await?;
     ctx.log(format!("{} is healthy", r.container_name)).await;
 
     ctx.stage(S::RegisteringUpstream).await?;
@@ -832,24 +834,21 @@ async fn build_image(ctx: &mut Ctx<'_>, app: &Application) -> Result<String, Out
 
 async fn wait_healthy(
     ctx: &Ctx<'_>,
+    app: &Application,
     container_id: &str,
     addr: SocketAddr,
     path: Option<&str>,
 ) -> Result<(), Outcome> {
     let deadline = tokio::time::Instant::now() + HEALTH_TIMEOUT;
     let mut last_note = tokio::time::Instant::now();
+    let worker = ctx.state.worker_for(app);
     loop {
         if ctx.state.db.cancel_requested(&ctx.dep.id).await? {
             return Err(Outcome::Cancelled);
         }
-        let st = ctx.state.worker.inspect(container_id).await?;
+        let st = worker.inspect(container_id).await?;
         if !st.running {
-            let logs = ctx
-                .state
-                .worker
-                .logs(container_id, 30)
-                .await
-                .unwrap_or_default();
+            let logs = worker.logs(container_id, 30).await.unwrap_or_default();
             for l in logs {
                 ctx.log(format!("[container] {l}")).await;
             }
@@ -861,7 +860,7 @@ async fn wait_healthy(
                     .unwrap_or_else(|| "?".into())
             )));
         }
-        if ambideploy_core::ipc::http_probe(addr, "localhost", path, Duration::from_secs(3)).await {
+        if worker.probe(container_id, addr, path).await? {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
@@ -899,10 +898,10 @@ pub async fn cleanup_stale(state: &AppState, app: &Application, keep: &str) {
     }
     let mut deployments: Vec<String> = Vec::new();
     for c in stale {
-        if let Err(e) = state.worker.stop(&c.container_id, 10).await {
+        if let Err(e) = state.worker_for(app).stop(&c.container_id, 10).await {
             tracing::warn!(container = %c.container_name, error = %e, "stop failed");
         }
-        if let Err(e) = state.worker.remove(&c.container_id).await {
+        if let Err(e) = state.worker_for(app).remove(&c.container_id).await {
             tracing::warn!(container = %c.container_name, error = %e, "remove failed");
             continue;
         }
@@ -915,10 +914,10 @@ pub async fn cleanup_stale(state: &AppState, app: &Application, keep: &str) {
     }
 }
 
-async fn remove_containers(state: &AppState, deployment_id: &str) {
+async fn remove_containers(state: &AppState, app: &Application, deployment_id: &str) {
     if let Ok(list) = state.db.list_containers(deployment_id).await {
         for c in list.iter().filter(|c| c.state != "removed") {
-            let _ = state.worker.remove(&c.container_id).await;
+            let _ = state.worker_for(app).remove(&c.container_id).await;
         }
     }
     let _ = state

@@ -254,7 +254,7 @@ See [docs/updating.md](docs/updating.md#uninstall).
 
 ## Remote agents
 
-A second server can report its health to this one. See
+A second server can run image applications for this one (no domains yet). See
 [docs/agents.md](docs/agents.md).
 
 ## Docker Compose installation

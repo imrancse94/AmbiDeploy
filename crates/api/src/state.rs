@@ -19,6 +19,8 @@ pub struct Inner {
     pub cfg: Config,
     pub secrets: SecretBox,
     pub worker: WorkerClient,
+    /// Work queued for remote agents.
+    pub agents: crate::tunnel::Hub,
     /// Latest persisted route snapshot version.
     pub routes_tx: watch::Sender<u64>,
     /// Highest version the proxy has fetched (acknowledgement for switching).
@@ -135,5 +137,15 @@ impl AppState {
         tokio::time::timeout(timeout, rx.wait_for(|v| *v >= version))
             .await
             .is_ok_and(|r| r.is_ok())
+    }
+}
+
+impl AppState {
+    /// The worker that runs this application's containers.
+    pub fn worker_for(&self, app: &ambideploy_database::Application) -> WorkerClient {
+        match &app.server_id {
+            Some(server) => self.worker.remote(self.agents.clone(), server),
+            None => self.worker.clone(),
+        }
     }
 }

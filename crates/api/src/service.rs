@@ -57,6 +57,9 @@ impl BuildArgsInput {
 #[derive(Debug, Deserialize)]
 pub struct AppInput {
     pub project_id: Option<String>,
+    /// Remote server to run on (image applications, administrators).
+    #[serde(default)]
+    pub server_id: Option<String>,
     pub name: Option<String>,
     /// `image` (default), `git`, `dockerfile` or `compose`.
     #[serde(default = "default_source")]
@@ -273,6 +276,7 @@ async fn app_row(
 
     let mut row = NewApplication {
         project_id,
+        server_id: None,
         name,
         source_type: input.source_type.clone(),
         image: None,
@@ -385,7 +389,25 @@ pub async fn create_app(state: &AppState, u: &AuthUser, input: AppInput) -> ApiR
             "a database in this project is already named '{name}'"
         )));
     }
-    let row = app_row(state, &input, project_id, name).await?;
+    let mut row = app_row(state, &input, project_id, name).await?;
+    if let Some(server) = non_empty(&input.server_id) {
+        u.require_admin()?;
+        if row.source_type != "image" {
+            return Err(ApiError::BadRequest(
+                "only image applications can run on a remote server".into(),
+            ));
+        }
+        let joined = state
+            .db
+            .list_remote_servers()
+            .await?
+            .iter()
+            .any(|s| s.id == server && s.cert_fingerprint.is_some());
+        if !joined {
+            return Err(ApiError::BadRequest("no such joined server".into()));
+        }
+        row.server_id = Some(server);
+    }
     if !u.is_admin() && (row.registry_id.is_some() || row.git_credential_id.is_some()) {
         return Err(ApiError::Forbidden);
     }
@@ -486,15 +508,26 @@ pub fn webhook_secret(state: &AppState, app: &Application) -> Option<String> {
 pub async fn delete_app(state: &AppState, u: &AuthUser, id: &str) -> ApiResult<()> {
     let app = access::app_write(state, u, id).await?;
     // Stop and remove only this app's labelled containers.
-    let containers = state.worker.list(Some(&app.id)).await.map_err(|e| {
-        ApiError::Unavailable(format!("cannot reach worker to remove containers: {e}"))
-    })?;
-    for c in containers {
-        state
-            .worker
-            .remove(&c.id)
-            .await
-            .map_err(|e| ApiError::Unavailable(e.to_string()))?;
+    let worker = state.worker_for(&app);
+    match worker.list(Some(&app.id)).await {
+        Ok(containers) => {
+            for c in containers {
+                worker
+                    .remove(&c.id)
+                    .await
+                    .map_err(|e| ApiError::Unavailable(e.to_string()))?;
+            }
+        }
+        // A lost server must not keep its applications forever. An
+        // administrator may delete them; the containers stay over there.
+        Err(e) if e.is_unreachable() && worker.is_remote() && u.is_admin() => {
+            audit(state, u, "application.delete_without_cleanup", id).await;
+        }
+        Err(e) => {
+            return Err(ApiError::Unavailable(format!(
+                "cannot reach worker to remove containers: {e}"
+            )));
+        }
     }
     state.db.delete_application(id).await?;
     state.publish_routes().await?;
@@ -562,7 +595,15 @@ pub async fn add_domain(
     app_id: &str,
     input: DomainInput,
 ) -> ApiResult<Domain> {
-    access::app_write(state, u, app_id).await?;
+    if access::app_write(state, u, app_id)
+        .await?
+        .server_id
+        .is_some()
+    {
+        return Err(ApiError::BadRequest(
+            "domains are not supported yet for applications on a remote server".into(),
+        ));
+    }
     if input.redirect_https && !input.ssl_enabled {
         return Err(ApiError::BadRequest(
             "redirect_https requires ssl_enabled".into(),

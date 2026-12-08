@@ -1,6 +1,5 @@
-//! The agent side: join a control plane, then send heartbeats.
-//!
-//! This agent only reports. It does not use Docker or accept commands.
+//! The agent side: join a control plane, send heartbeats and, if allowed to
+//! use Docker, run the deployment tasks queued for this server.
 
 use std::path::Path;
 use std::time::Duration;
@@ -14,15 +13,20 @@ use hyper_util::rt::TokioExecutor;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
+use tokio::sync::Semaphore;
 
 use ambideploy_security::{pki, write_secret_file};
+
+use crate::agent_exec::Executor;
+use crate::tunnel::Task;
 
 use crate::agents::{
     CertificateReply, EnrollRequest, Heartbeat, JOIN_PREFIX, JoinCode, RenewRequest,
 };
 
 const INTERVAL: Duration = Duration::from_secs(30);
-const TIMEOUT: Duration = Duration::from_secs(20);
+const TIMEOUT: Duration = Duration::from_secs(40);
+const PARALLEL_TASKS: usize = 4;
 /// Renew this long before the certificate expires.
 const RENEW_BEFORE: Duration = Duration::from_secs(60 * 86_400);
 
@@ -80,7 +84,7 @@ async fn post(
             format!("{e}{}", cause.unwrap_or_default())
         })?;
         let status = resp.status();
-        let body = Limited::new(resp.into_body(), 64 * 1024)
+        let body = Limited::new(resp.into_body(), 4 * 1024 * 1024)
             .collect()
             .await
             .map_err(err)?
@@ -193,9 +197,45 @@ fn needs_renewal(dir: &Path) -> bool {
         .is_some_and(|age| age + RENEW_BEFORE > lifetime)
 }
 
-/// Heartbeat forever.
-pub async fn run(dir: &Path) -> Result<(), String> {
+/// Fetch one task, if any arrives, and run it in the background.
+pub async fn work_once(
+    dir: &Path,
+    executor: &Executor,
+    slots: &std::sync::Arc<Semaphore>,
+) -> Result<(), String> {
+    let slot = slots.clone().acquire_owned().await.map_err(err)?;
+    let body = call(dir, "/agent/v1/tasks", &()).await?;
+    let Some(task) = serde_json::from_slice::<Option<Task>>(&body).map_err(err)? else {
+        return Ok(());
+    };
+    let (dir, executor) = (dir.to_path_buf(), executor.clone());
+    tokio::spawn(async move {
+        let _slot = slot;
+        let result = executor.run(&task).await;
+        let path = format!("/agent/v1/tasks/{}", task.id);
+        if let Err(e) = call(&dir, &path, &result).await {
+            tracing::warn!(error = %e, "cannot report a task result");
+        }
+    });
+    Ok(())
+}
+
+async fn work(dir: std::path::PathBuf, executor: Executor) {
+    let slots = std::sync::Arc::new(Semaphore::new(PARALLEL_TASKS));
+    loop {
+        if let Err(e) = work_once(&dir, &executor, &slots).await {
+            tracing::warn!(error = %e, "cannot fetch work");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+}
+
+/// Heartbeat forever and, with an executor, take on deployment work.
+pub async fn run(dir: &Path, executor: Option<Executor>) -> Result<(), String> {
     read(dir, IDENTITY)?;
+    if let Some(executor) = executor {
+        tokio::spawn(work(dir.to_path_buf(), executor));
+    }
     let mut tick = tokio::time::interval(INTERVAL);
     loop {
         tick.tick().await;

@@ -440,6 +440,7 @@ pub fn apps(
     projects: Vec<ProjectRow>,
     credentials: Vec<Choice>,
     registries: Vec<Choice>,
+    servers: Vec<Choice>,
     can_write: bool,
 ) -> String {
     let form = (can_write && !projects.is_empty()).then(|| {
@@ -466,6 +467,15 @@ pub fn apps(
             }
         };
         let regs = registries.clone();
+        let server_select = (!servers.is_empty()).then(|| {
+            let servers = servers.clone();
+            view! {
+                <div class="field"><label>"Runs on (remote servers: no domains yet)"</label>
+                    <select name="server_id"><option value="">"this server"</option>
+                    {servers.into_iter().map(|(id, n)| view! { <option value=id>{n}</option> }).collect_view()}</select>
+                </div>
+            }
+        });
         view! {
             <div class="card"><h2>"New application"</h2>
                 <details open><summary>"Docker image (Docker Hub, GHCR, any registry)"</summary>
@@ -476,6 +486,7 @@ pub fn apps(
                         <select name="registry_id"><option value="">"none (public image)"</option>
                         {regs.into_iter().map(|(id, n)| view! { <option value=id>{n}</option> }).collect_view()}</select>
                     </div>
+                    {server_select}
                     <button class="btn" type="submit">"Create"</button>
                 </form></details>
                 <details><summary>"Git repository with a Dockerfile (built on this server)"</summary>

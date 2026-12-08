@@ -258,6 +258,12 @@ enum AgentCmd {
     Run {
         #[arg(long, default_value = "/opt/ambideploy/agent")]
         dir: PathBuf,
+        /// Also run deployments on this server's Docker Engine. Access to
+        /// Docker is equivalent to root: the control plane gets that power.
+        #[arg(long)]
+        docker: bool,
+        #[arg(long, default_value = "/var/run/docker.sock")]
+        docker_socket: PathBuf,
     },
 }
 
@@ -387,12 +393,46 @@ fn agent(cmd: AgentCmd) -> Result<(), String> {
                 println!("Joined. Start the agent with: ambideploy agent run");
                 Ok(())
             }
-            AgentCmd::Run { dir } => {
+            AgentCmd::Run {
+                dir,
+                docker,
+                docker_socket,
+            } => {
                 init_tracing();
-                ambideploy_api::agent_client::run(&dir).await
+                let executor = if docker {
+                    Some(agent_executor(&dir, &docker_socket).await?)
+                } else {
+                    None
+                };
+                ambideploy_api::agent_client::run(&dir, executor).await
             }
         }
     })
+}
+
+/// The worker, in the agent's own process.
+async fn agent_executor(
+    dir: &std::path::Path,
+    docker_socket: &std::path::Path,
+) -> Result<ambideploy_api::agent_exec::Executor, String> {
+    use ambideploy_core::config::UpstreamMode;
+    let docker =
+        ambideploy_worker::docker::DockerOps::connect(docker_socket, UpstreamMode::ContainerIp)
+            .map_err(|e| e.to_string())?
+            .negotiate()
+            .await
+            .map_err(|e| format!("cannot reach Docker: {e}"))?;
+    let token = ambideploy_security::random_token(32);
+    let state = ambideploy_worker::WorkerState::new(
+        docker,
+        token.clone(),
+        ambideploy_worker::build::BuildEnv::new(dir.join("work"), docker_socket.to_path_buf()),
+        1,
+    );
+    Ok(ambideploy_api::agent_exec::Executor::new(
+        ambideploy_worker::router(state),
+        token,
+    ))
 }
 
 const UNITS: [&str; 3] = [

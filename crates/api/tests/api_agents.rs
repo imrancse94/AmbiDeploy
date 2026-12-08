@@ -129,3 +129,148 @@ async fn certificates_from_another_authority_are_refused() {
     assert!(e.to_lowercase().contains("certificate"), "{e}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Deploy an image application to an agent whose "worker" is a stand-in, so
+/// the whole path (queue, mTLS, allow list, health probe) runs without Docker.
+#[tokio::test]
+async fn deploy_through_an_agent() {
+    use axum::extract::State;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    let (st, cookie) = setup().await;
+    let dir = temp_dir();
+    agent_client::join(&join_code(&st, &cookie, "edge-1").await, &dir)
+        .await
+        .unwrap();
+    let server = st.db.list_remote_servers().await.unwrap().remove(0).id;
+
+    // The application's "container" is a local listener.
+    let app_port = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(
+            async move { axum::serve(l, Router::new().route("/", get(|| async {}))).await },
+        );
+        port
+    };
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let worker = Router::new()
+        .route("/v1/system", get(|| async {
+            Json(json!({"docker_version": "t", "api_version": "t", "os": "linux", "arch": "t",
+                        "containers_running": 0, "managed_containers": 0}))
+        }))
+        .route("/v1/images/pull", post(|| async {
+            Json(json!({"image_id": "sha256:abc", "repo_digest": null, "log": []}))
+        }))
+        .route("/v1/containers", post(move |State(seen): State<Arc<Mutex<Vec<String>>>>, Json(r): Json<Value>| async move {
+            seen.lock().unwrap().push(format!("run {}", r["env"][0][1].as_str().unwrap()));
+            Json(json!({"container_id": "c1", "container_name": "ambi-web",
+                        "upstream_host": "127.0.0.1", "upstream_port": app_port}))
+        }).get(|| async { Json(json!([])) }))
+        .route("/v1/containers/{id}", get(|| async {
+            Json(json!({"id": "c1", "name": "ambi-web", "image": "i", "state": "running", "running": true,
+                        "exit_code": null, "health": null, "app_id": null, "deployment_id": null, "created": null}))
+        }).delete(|| async { axum::http::StatusCode::NO_CONTENT }))
+        .with_state(seen.clone());
+    let executor = ambideploy_api::agent_exec::Executor::new(worker, "t".into());
+    tokio::spawn({
+        let dir = dir.clone();
+        async move { agent_client::run(&dir, Some(executor)).await }
+    });
+
+    let project = st.db.create_project("p", "").await.unwrap();
+    let u = root(&st).await;
+    let input = serde_json::from_value(json!({
+        "project_id": project.id, "server_id": server, "name": "web",
+        "image": "nginx:1", "internal_port": 80
+    }))
+    .unwrap();
+    // Wait until the agent has asked for work once.
+    for _ in 0..100 {
+        let probe = st
+            .agents
+            .call(
+                &server,
+                "GET",
+                "/v1/system",
+                None,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+        if probe.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // The agent refuses what a deployment does not need.
+    let refused = st
+        .agents
+        .call(
+            &server,
+            "POST",
+            "/v1/builds",
+            None,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.status, 403);
+
+    let app = ambideploy_api::service::create_app(&st, &u, input)
+        .await
+        .unwrap();
+    ambideploy_api::service::set_env(
+        &st,
+        &u,
+        &app.id,
+        serde_json::from_value(json!({"key": "A", "value": "hello"})).unwrap(),
+    )
+    .await
+    .unwrap();
+    // Domains are refused: no proxy runs over there yet.
+    let domain = serde_json::from_value(json!({"domain": "web.example.com"})).unwrap();
+    assert!(
+        ambideploy_api::service::add_domain(&st, &u, &app.id, domain)
+            .await
+            .is_err()
+    );
+
+    tokio::spawn(ambideploy_api::engine::run(st.clone()));
+    let d = ambideploy_api::service::enqueue_for_app(&st, &app, "manual", None, None, None)
+        .await
+        .unwrap();
+    let mut status = String::new();
+    for _ in 0..200 {
+        status = st.db.get_deployment(&d.id).await.unwrap().unwrap().status;
+        if ["SUCCESS", "FAILED"].contains(&status.as_str()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(status, "SUCCESS");
+    assert_eq!(*seen.lock().unwrap(), ["run hello"]);
+
+    // A server with applications cannot be removed.
+    assert!(agents::delete(&st, &u, &server).await.is_err());
+    ambideploy_api::service::delete_app(&st, &u, &app.id)
+        .await
+        .unwrap();
+    agents::delete(&st, &u, &server).await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn root(st: &AppState) -> ambideploy_api::auth::AuthUser {
+    let user = st.db.list_users().await.unwrap().remove(0);
+    ambideploy_api::auth::AuthUser {
+        user,
+        csrf: String::new(),
+        via_token: false,
+        token_hash: None,
+        session_hash: None,
+        ip: None,
+        projects: Default::default(),
+    }
+}

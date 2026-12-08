@@ -3,9 +3,10 @@
 An agent runs on a second Linux server and reports its health to your
 AmbiDeploy server.
 
-**What it does today:** enrollment, a heartbeat every 30 seconds (version,
-platform, CPU, memory, disk) and certificate renewal. **What it does not do
-yet:** deploy applications, use Docker or run a proxy on the remote server.
+**What works:** enrollment, heartbeats, certificate renewal, and deploying
+**image applications** to the server. **Not yet:** domains or a proxy on the
+remote server, Git, Dockerfile or Compose applications, databases, live logs,
+the terminal, and monitoring of remote containers.
 
 ## 1. Turn on the agent listener
 
@@ -37,8 +38,12 @@ Copy the `ambideploy` binary to `/usr/local/bin` on the new server, then:
 
 ```bash
 sudo ambideploy agent join ambi-join.…
-sudo ambideploy agent run
+sudo ambideploy agent run --docker
 ```
+
+Without `--docker` the agent only reports health. With it, the server needs
+Docker Engine, and your AmbiDeploy server can start containers there. Treat
+that as root access to the remote server.
 
 To keep the code out of the process list, pass it in
 `AMBIDEPLOY_JOIN_CODE` instead of as an argument.
@@ -53,7 +58,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/ambideploy agent run
+ExecStart=/usr/local/bin/ambideploy agent run --docker
 Restart=always
 RestartSec=10
 NoNewPrivileges=true
@@ -73,9 +78,31 @@ sudo systemctl enable --now ambideploy-agent
 
 A server shows **online** if it sent a heartbeat in the last 90 seconds.
 
+## Deploying to a server
+
+An owner or administrator creates an image application and picks the server
+under **Runs on** (API: `server_id`). The server cannot be changed later.
+Deploy and roll back as usual: the new containers are health checked on that
+server before the old ones are drained and removed.
+
+- Domains are refused for these applications, so nothing routes to them.
+  No ports are published.
+- The application cannot reach databases on your AmbiDeploy server.
+- The server receives the application's environment variables and registry
+  password.
+- Volumes are created on the remote server and are not backed up.
+- Remove its applications before removing a server. If the server is gone for
+  good, an administrator can still delete them; any containers stay on it.
+- If the agent restarts during a deployment, that deployment fails; run it
+  again.
+
 ## Security
 
-- The agent only connects out. Nothing listens on the remote server.
+- The agent accepts only these operations: Docker version, image pull,
+  container run, list, inspect, logs, stop, remove and health probe. It
+  refuses builds, Compose, databases and shells.
+
+- The agent only connects out. It opens no port on the remote server.
 - The join code carries this server's private CA certificate. The agent
   trusts that CA only, so it verifies the server before sending the token.
 - The agent generates its own key; only a signing request leaves the server.

@@ -4,6 +4,7 @@
 
 pub mod access;
 pub mod agent_client;
+pub mod agent_exec;
 pub mod agents;
 pub mod api_v1;
 pub mod auth;
@@ -20,6 +21,7 @@ pub mod service;
 pub mod state;
 pub mod tls;
 pub mod tokens;
+pub mod tunnel;
 pub mod two_factor;
 pub mod ui;
 pub mod ui_account;
@@ -120,6 +122,7 @@ pub async fn make_state(
     Ok(AppState(Arc::new(Inner {
         db,
         worker: WorkerClient::new(cfg.worker.socket.clone(), opts.worker_token),
+        agents: Default::default(),
         routes_tx: watch::channel(latest).0,
         proxy_seen: watch::channel(0).0,
         engine_wake: Notify::new(),

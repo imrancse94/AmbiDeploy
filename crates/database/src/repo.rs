@@ -319,6 +319,8 @@ impl Db {
 #[derive(Debug, Clone)]
 pub struct NewApplication {
     pub project_id: String,
+    /// Remote server to run on; `None` is this server. Set at creation only.
+    pub server_id: Option<String>,
     pub name: String,
     /// `image`, `git`, `dockerfile` or `compose`.
     pub source_type: String,
@@ -349,6 +351,7 @@ impl NewApplication {
     pub fn image(project_id: &str, name: &str, image: &str, port: i64) -> Self {
         Self {
             project_id: project_id.into(),
+            server_id: None,
             name: name.into(),
             source_type: "image".into(),
             image: Some(image.into()),
@@ -436,8 +439,8 @@ impl Db {
             "INSERT INTO applications (id, project_id, name, source_type, image, registry_id, internal_port, replicas,
                 cpu_limit_millis, memory_limit_mb, health_check_path, restart_policy, created_at, updated_at,
                 git_url, git_branch, git_credential_id, build_context, dockerfile_path, dockerfile_inline, build_args,
-                compose_inline, compose_file, compose_service, auto_deploy)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                compose_inline, compose_file, compose_service, auto_deploy, server_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&a.project_id)
@@ -464,6 +467,7 @@ impl Db {
         .bind(&a.compose_file)
         .bind(&a.compose_service)
         .bind(a.auto_deploy)
+        .bind(&a.server_id)
         .execute(&self.pool)
         .await
         .map_err(|e| DbError::from_write(e, "application"))?;
@@ -1026,7 +1030,11 @@ impl Db {
                 continue;
             };
             let mut upstreams = Vec::new();
-            if let Some(dep) = &app.current_deployment_id {
+            // A remote container's address means nothing to this proxy and
+            // could collide with a local container's.
+            if app.server_id.is_none()
+                && let Some(dep) = &app.current_deployment_id
+            {
                 for c in self.list_containers(dep).await? {
                     if c.state == "running"
                         && let (Some(h), Some(p)) = (c.upstream_host, c.upstream_port)

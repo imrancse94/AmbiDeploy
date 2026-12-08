@@ -40,7 +40,7 @@ pub fn servers(ctx: &PageCtx, rows: Vec<ServerRow>) -> String {
         "Servers",
         view! {
             <div class="card">
-                <p class="muted">"Remote agents report health only. Applications still run on this server."</p>
+                <p class="muted">"Image applications can run on a joined server whose agent was started with --docker. Domains for them are not supported yet."</p>
                 <table>
                     <thead><tr><th>"Name"</th><th>"State"</th><th>"Last seen"</th><th>"Reported"</th><th></th></tr></thead>
                     <tbody>{list}</tbody>
@@ -66,7 +66,7 @@ pub fn join_code(ctx: &PageCtx, code: String) -> String {
             <div class="card">
                 <h2>"Run this on the new server"</h2>
                 <p>"The code works once, for 15 minutes, and is not shown again."</p>
-                <pre><code>{format!("sudo ambideploy agent join {code}\nsudo ambideploy agent run")}</code></pre>
+                <pre><code>{format!("sudo ambideploy agent join {code}\nsudo ambideploy agent run --docker")}</code></pre>
                 <p><a href="/servers">"Back to servers"</a></p>
             </div>
         },

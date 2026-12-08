@@ -341,7 +341,10 @@ AmbiDeploy defends against:
 - A private CA (key encrypted with the master key) signs agent certificates.
   Only the public key is taken from an agent's signing request.
 - A server's identity is its certificate fingerprint; removing the server
-  revokes it. Agents cannot send commands or read control plane data.
+  revokes it. Agents cannot send commands or read control plane data; they
+  only answer tasks queued for their own server.
+- `agent run --docker` lets the control plane start containers on that
+  server. The agent enforces its own list of allowed operations.
 - The listener caps connections (256), handshake time, request time and body
   size. It has no per-address rate limit: restrict the port with a firewall.
 

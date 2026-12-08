@@ -519,6 +519,14 @@ async fn apps(
         })
         .collect();
     let (creds, regs) = source_choices(&st, &u, None).await;
+    // Empty for members: only administrators place applications.
+    let servers = crate::agents::list(&st, &u)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.cert_fingerprint.is_some())
+        .map(|s| (s.id, s.name))
+        .collect();
     page(
         pages::apps(
             &ctx(&u, "apps", &headers),
@@ -526,6 +534,7 @@ async fn apps(
             prow,
             creds,
             regs,
+            servers,
             u.can_write_somewhere(),
         ),
         &headers,
@@ -537,6 +546,7 @@ struct AppForm {
     #[serde(rename = "_csrf")]
     csrf: String,
     project_id: Option<String>,
+    server_id: Option<String>,
     name: Option<String>,
     source_type: Option<String>,
     image: Option<String>,
@@ -575,6 +585,7 @@ impl AppForm {
         let source_type = self.source_type.clone().unwrap_or_else(|| "image".into());
         Ok(AppInput {
             project_id: self.project_id.clone(),
+            server_id: self.server_id.clone(),
             name: self.name.clone(),
             image: self.image.clone(),
             registry_id: self.registry_id.clone(),

@@ -9,6 +9,8 @@ use serde::de::DeserializeOwned;
 use ambideploy_core::ipc;
 use ambideploy_core::worker_api::*;
 
+use crate::agent_exec::{PROBE_PATH, ProbeReply, ProbeRequest};
+
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerClientError {
     #[error("worker unreachable: {0}")]
@@ -29,11 +31,53 @@ impl WorkerClientError {
 pub struct WorkerClient {
     socket: PathBuf,
     token: String,
+    /// Set when the requests go to a remote server's agent instead.
+    remote: Option<(crate::tunnel::Hub, String)>,
 }
 
 impl WorkerClient {
     pub fn new(socket: PathBuf, token: String) -> Self {
-        Self { socket, token }
+        Self {
+            socket,
+            token,
+            remote: None,
+        }
+    }
+
+    /// A client for the worker inside a remote server's agent. Only the
+    /// operations of image deployments work there.
+    pub fn remote(&self, hub: crate::tunnel::Hub, server_id: &str) -> Self {
+        Self {
+            // No local socket: anything not tunnelled must fail, not run here.
+            socket: PathBuf::new(),
+            token: String::new(),
+            remote: Some((hub, server_id.to_string())),
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// Health probe of a container, from the machine it runs on.
+    pub async fn probe(
+        &self,
+        container_id: &str,
+        addr: std::net::SocketAddr,
+        path: Option<&str>,
+    ) -> Result<bool, WorkerClientError> {
+        if !self.is_remote() {
+            let timeout = Duration::from_secs(3);
+            return Ok(ipc::http_probe(addr, "localhost", path, timeout).await);
+        }
+        let req = ProbeRequest {
+            container_id: container_id.into(),
+            path: path.map(str::to_string),
+        };
+        Ok(self
+            .call::<ProbeReply>("POST", PROBE_PATH, Some(&req), Duration::from_secs(30))
+            .await?
+            .is_some_and(|r| r.healthy))
     }
 
     async fn call<T: DeserializeOwned>(
@@ -44,22 +88,30 @@ impl WorkerClient {
         timeout: Duration,
     ) -> Result<Option<T>, WorkerClientError> {
         let body = body.map(|b| serde_json::to_vec(b).expect("serializable"));
-        let r = ipc::request(&self.socket, method, path, &self.token, body, timeout)
-            .await
-            .map_err(|e| WorkerClientError::Unreachable(e.to_string()))?;
-        if !r.is_success() {
-            let message = serde_json::from_slice::<WorkerError>(&r.body)
+        let r = match &self.remote {
+            None => ipc::request(&self.socket, method, path, &self.token, body, timeout)
+                .await
+                .map(|r| (r.status, r.body.to_vec()))
+                .map_err(|e| WorkerClientError::Unreachable(e.to_string()))?,
+            Some((hub, server)) => {
+                let body = body.map(|b| String::from_utf8_lossy(&b).into_owned());
+                hub.call(server, method, path, body, timeout)
+                    .await
+                    .map(|r| (r.status, r.body.into_bytes()))
+                    .map_err(WorkerClientError::Unreachable)?
+            }
+        };
+        let (status, bytes) = r;
+        if !(200..300).contains(&status) {
+            let message = serde_json::from_slice::<WorkerError>(&bytes)
                 .map(|e| e.error)
-                .unwrap_or_else(|_| String::from_utf8_lossy(&r.body).chars().take(300).collect());
-            return Err(WorkerClientError::Rejected {
-                status: r.status,
-                message,
-            });
+                .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).chars().take(300).collect());
+            return Err(WorkerClientError::Rejected { status, message });
         }
-        if r.status == 204 || r.body.is_empty() {
+        if status == 204 || bytes.is_empty() {
             return Ok(None);
         }
-        serde_json::from_slice(&r.body)
+        serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|e| WorkerClientError::Decode(e.to_string()))
     }

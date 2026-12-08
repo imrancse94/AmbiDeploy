@@ -18,7 +18,7 @@ Last updated: 2026-12-07 (update, rollback, uninstall), version 0.1.0 (unrelease
 | 6. Dashboard | **Partial.** SSR pages work with real data. Not done: WASM hydration, live WebSocket logs, terminal, monitoring charts |
 | 7. Deployment engine | **Done.** Image, Git (Dockerfile), pasted Dockerfile and Compose sources; registry and Git credentials; volumes; GitHub, GitLab and CI deploy webhooks; zero-downtime switching and rollback. Not done: GitHub App integration, branch and commit browsing in the UI, buildpacks (no Dockerfile) |
 | 8. Databases and backup | **Done.** PostgreSQL, MySQL, MariaDB, Redis, Valkey, MongoDB; encrypted dumps, schedules, retention, S3-compatible offsite copies, verify, restore with safety backup; control-plane backup and `ambideploy backup`/`restore`. Not done: application volume backups |
-| 9. Multi-server | **Step 1 of 3.** Agent enrollment, mutual TLS, heartbeat, renewal, revocation, Servers page (docs/agents.md). Tested over loopback only, not between two machines. Not done: remote deployment, per-server proxy, SSH provisioning, server groups, agent updates |
+| 9. Multi-server | **Steps 1-2 of 3.** Agent enrollment, mutual TLS, heartbeat, renewal, revocation, Servers page, image deployment to a server (docs/agents.md). Tested over loopback with a stand-in worker: not between two machines and not against a remote Docker Engine. Not done: per-server proxy and domains, SSH provisioning, server groups, agent updates |
 | 10. Installation and distribution | **Done.** Native installer, Compose install, CI and release workflows, signed `update`, `rollback`, `uninstall`. Not done: a published release (workflows have not run) |
 | 11. Security and optimization | **Ongoing.** Benchmarks below |
 
@@ -287,7 +287,7 @@ Last updated: 2026-12-07 (update, rollback, uninstall), version 0.1.0 (unrelease
 - Automated major-version upgrades of databases.
 
 **Other features**
-- Multi-server: remote deployment, per-server proxy and route sync, SSH provisioning.
+- Multi-server: per-server proxy and route sync, non-image sources, remote logs, SSH provisioning.
 - `update` against a real GitHub release; socket-handover proxy upgrade;
   Docker Compose update automation.
 - Teams (permissions are per project and per user).
@@ -305,7 +305,7 @@ Last updated: 2026-12-07 (update, rollback, uninstall), version 0.1.0 (unrelease
 ## Tests
 
 `AMBIDEPLOY_DOCKER_TESTS=1 AMBIDEPLOY_NETWORK_TESTS=1 cargo test --workspace`
-passes all 178 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
+passes all 180 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
 `cargo deny check` also pass (2026-12-08). With `AMBIDEPLOY_DB_TEST_ENGINES=all`,
 the database test covers all six engines (last run for Phase 8).
 
@@ -325,7 +325,7 @@ the database test covers all six engines (last run for Phase 8).
 | api project permissions (every project resource and page, domain and credential misuse) | 2 |
 | api WebSocket streams (authorization, origin, revocation, limits) / OpenAPI matches router | 2 / 1 |
 | api notifications (permissions, URL rules, once-only delivery, signature, retry, page) | 3 |
-| api agents (join once, heartbeat, renewal, revocation, foreign certificates) | 2 |
+| api agents (join once, heartbeat, renewal, revocation, foreign certificates, deploy through an agent, allow list) | 4 |
 | database | 8 |
 | security (certificate parsing, backup file format, TOTP) | 15 |
 | dashboard | 3 |

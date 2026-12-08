@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Extension, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, State};
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::Engine;
@@ -28,6 +28,7 @@ use ambideploy_security::{self as sec, pki};
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::tunnel::{Task, TaskResult};
 
 pub const JOIN_PREFIX: &str = "ambi-join.";
 const JOIN_TTL_SECS: i64 = 15 * 60;
@@ -36,6 +37,9 @@ pub const OFFLINE_AFTER_SECS: i64 = 90;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECTION_LIMIT: Duration = Duration::from_secs(60);
 const MAX_CONNECTIONS: usize = 256;
+/// How long a poll for work is held open (under the connection limit).
+const POLL_WAIT: Duration = Duration::from_secs(25);
+const MAX_RESULT_BODY: usize = 3 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct JoinCode {
@@ -152,9 +156,22 @@ pub async fn add(st: &AppState, u: &AuthUser, name: &str) -> Result<(String, Str
 /// Remove a server; its certificate stops being accepted at once.
 pub async fn delete(st: &AppState, u: &AuthUser, id: &str) -> Result<(), ApiError> {
     u.require_admin()?;
+    let apps = st.db.list_applications(None).await?;
+    let used: Vec<&str> = apps
+        .iter()
+        .filter(|a| a.server_id.as_deref() == Some(id))
+        .map(|a| a.name.as_str())
+        .collect();
+    if !used.is_empty() {
+        return Err(ApiError::Conflict(format!(
+            "delete these applications first: {}",
+            used.join(", ")
+        )));
+    }
     if !st.db.delete_remote_server(id).await? {
         return Err(ApiError::NotFound);
     }
+    st.agents.forget(id);
     audit(st, Some(&u.user.id), "server.delete", id).await;
     Ok(())
 }
@@ -223,6 +240,33 @@ async fn renew(
     Ok(Json(CertificateReply { cert_pem }))
 }
 
+async fn next_task(
+    State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
+) -> Result<Json<Option<Task>>, ApiError> {
+    let id = server_id(&st, &peer).await?;
+    Ok(Json(st.agents.poll(&id, POLL_WAIT).await))
+}
+
+async fn task_result(
+    State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
+    Path(task): Path<String>,
+    body: axum::body::Body,
+) -> Result<(), ApiError> {
+    // Identify the agent before reading a large body.
+    let id = server_id(&st, &peer).await?;
+    let bytes = axum::body::to_bytes(body, MAX_RESULT_BODY)
+        .await
+        .map_err(|_| ApiError::BadRequest("result too large".into()))?;
+    let result: TaskResult = serde_json::from_slice(&bytes)
+        .map_err(|_| ApiError::BadRequest("invalid result".into()))?;
+    if !st.agents.complete(&id, &task, result) {
+        return Err(ApiError::NotFound);
+    }
+    Ok(())
+}
+
 async fn tls_config(st: &AppState) -> Result<rustls::ServerConfig, ApiError> {
     ambideploy_acme::install_crypto_provider();
     let host = st
@@ -257,6 +301,8 @@ pub async fn serve(st: AppState, listener: TcpListener) -> Result<(), ApiError> 
         .route("/agent/v1/enroll", post(enroll))
         .route("/agent/v1/heartbeat", post(heartbeat))
         .route("/agent/v1/renew", post(renew))
+        .route("/agent/v1/tasks", post(next_task))
+        .route("/agent/v1/tasks/{id}", post(task_result))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(st);
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
