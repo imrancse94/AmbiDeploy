@@ -9,6 +9,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # Debug info for every test binary fills the runner's disk.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
   # Image names must be lowercase; the repository name is not.
   IMAGE: ghcr.io/imrancse94/ambideploy
 
