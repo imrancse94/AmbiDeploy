@@ -19,6 +19,8 @@ mod two_factor;
 pub use members::ProjectMember;
 mod users;
 pub use tokens::ApiTokenInfo;
+pub mod notifications;
+pub use notifications::NotificationChannel;
 
 pub use models::*;
 

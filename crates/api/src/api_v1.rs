@@ -964,6 +964,40 @@ async fn rotate_webhook(
     ))
 }
 
+async fn list_notifications(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(crate::notifications::list(&st, &u).await?))
+}
+
+async fn create_notification(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Json(i): Json<crate::notifications::ChannelInput>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let id = crate::notifications::create(&st, &u, i).await?;
+    Ok((StatusCode::CREATED, ok(json!({ "id": id }))))
+}
+
+async fn delete_notification(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    crate::notifications::delete(&st, &u, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn test_notification(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    crate::notifications::test(&st, &u, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn openapi(ApiUser(_): ApiUser) -> Json<Value> {
     Json(crate::openapi::document())
 }
@@ -972,6 +1006,12 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
         .route("/openapi.json", get(openapi))
+        .route(
+            "/notifications",
+            get(list_notifications).post(create_notification),
+        )
+        .route("/notifications/{id}", delete(delete_notification))
+        .route("/notifications/{id}/test", post(test_notification))
         .route("/ws/deployments/{id}", get(crate::ws::deployment))
         .route("/ws/monitoring", get(crate::ws::monitoring))
         .route("/ws/containers/{id}/logs", get(crate::ws::container_logs))

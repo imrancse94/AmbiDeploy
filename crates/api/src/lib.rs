@@ -11,6 +11,7 @@ pub mod engine;
 pub mod error;
 pub mod internal;
 pub mod monitor;
+pub mod notifications;
 pub mod openapi;
 pub mod remote;
 pub mod service;
@@ -21,6 +22,7 @@ pub mod two_factor;
 pub mod ui;
 pub mod ui_account;
 pub mod ui_data;
+pub mod ui_notifications;
 pub mod ui_routing;
 pub mod ui_users;
 pub mod users;
@@ -83,6 +85,7 @@ pub fn router(state: AppState) -> Router {
         .merge(ui::router())
         .merge(ui_account::router())
         .merge(ui_data::router())
+        .merge(ui_notifications::router())
         .merge(ui_routing::router())
         .merge(ui_users::router())
         .nest("/api/v1", api_v1::router())
@@ -144,6 +147,7 @@ pub async fn serve(opts: CoreOptions) -> anyhow_lite::Result<()> {
     tokio::spawn(engine::run(state.clone()));
     tokio::spawn(tls::run(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
+    tokio::spawn(notifications::run(state.clone()));
     {
         let st = state.clone();
         tokio::spawn(async move { databases::reconcile(&st).await });

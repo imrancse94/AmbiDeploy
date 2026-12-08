@@ -14,7 +14,7 @@ Last updated: 2026-12-07 (update, rollback, uninstall), version 0.1.0 (unrelease
 | 2. Docker engine | **Mostly done.** Privileged worker: images, BuildKit builds, Compose v2, volumes, image pruning. Container log following and shells. Not done: events beyond ingress, stats |
 | 3. Pingora proxy | **Done.** Including rate and connection limits, in-flight limits, custom error pages, IP allow and deny lists, header rules. Not done: gRPC (HTTP/2 upstreams) |
 | 4. HTTPS and certificates | **Done, except a run against a real CA.** HTTPS listener, dynamic SNI, hot replacement, ACME HTTP-01/DNS-01 (Cloudflare), renewal, uploads, redirects. The ACME order flow has not yet run against Pebble or Let's Encrypt staging (see Pending) |
-| 5. Control plane | **Done for the vertical slice.** Two-factor authentication (TOTP, recovery codes, CLI reset). User management, API tokens, project-level permissions, OpenAPI (requests only), WebSocket deployment, container log and monitoring streams, administrator terminal. Not done: teams |
+| 5. Control plane | **Done for the vertical slice.** Two-factor authentication (TOTP, recovery codes, CLI reset). User management, API tokens, project-level permissions, OpenAPI (requests only), WebSocket deployment, container log and monitoring streams, administrator terminal, notifications (webhook, Slack, Discord, Telegram). Not done: teams, email |
 | 6. Dashboard | **Partial.** SSR pages work with real data. Not done: WASM hydration, live WebSocket logs, terminal, monitoring charts |
 | 7. Deployment engine | **Done.** Image, Git (Dockerfile), pasted Dockerfile and Compose sources; registry and Git credentials; volumes; GitHub, GitLab and CI deploy webhooks; zero-downtime switching and rollback. Not done: GitHub App integration, branch and commit browsing in the UI, buildpacks (no Dockerfile) |
 | 8. Databases and backup | **Done.** PostgreSQL, MySQL, MariaDB, Redis, Valkey, MongoDB; encrypted dumps, schedules, retention, S3-compatible offsite copies, verify, restore with safety backup; control-plane backup and `ambideploy backup`/`restore`. Not done: application volume backups |
@@ -305,7 +305,7 @@ Last updated: 2026-12-07 (update, rollback, uninstall), version 0.1.0 (unrelease
 ## Tests
 
 `AMBIDEPLOY_DOCKER_TESTS=1 AMBIDEPLOY_NETWORK_TESTS=1 cargo test --workspace`
-passes all 173 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
+passes all 176 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
 `cargo deny check` also pass (2026-12-08). With `AMBIDEPLOY_DB_TEST_ENGINES=all`,
 the database test covers all six engines (last run for Phase 8).
 
@@ -324,6 +324,7 @@ the database test covers all six engines (last run for Phase 8).
 | api users (who manages whom, disable, password reset and change) | 2 |
 | api project permissions (every project resource and page, domain and credential misuse) | 2 |
 | api WebSocket streams (authorization, origin, revocation, limits) / OpenAPI matches router | 2 / 1 |
+| api notifications (permissions, URL rules, once-only delivery, signature, retry, page) | 3 |
 | database | 8 |
 | security (certificate parsing, backup file format, TOTP) | 15 |
 | dashboard | 3 |

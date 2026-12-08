@@ -10,6 +10,10 @@ use serde_json::{Map, Value, json};
 /// a trailing `!` marks a required field.
 #[rustfmt::skip]
 const OPERATIONS: &[(&str, &str, &str, &str)] = &[
+    ("get", "/notifications", "List notification channels (administrators)", ""),
+    ("post", "/notifications", "Add a channel", "name:s! kind:s! url:s secret:s telegram_token:s telegram_chat_id:s events:o!"),
+    ("delete", "/notifications/{id}", "Delete a channel", ""),
+    ("post", "/notifications/{id}/test", "Send a test message", ""),
     ("get", "/health", "Service health (no authentication)", ""),
     ("get", "/openapi.json", "This document", ""),
     ("post", "/auth/login", "Sign in and get a session cookie and CSRF token", "username:s! password:s! totp:s"),

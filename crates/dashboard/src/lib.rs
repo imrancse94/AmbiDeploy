@@ -7,6 +7,7 @@
 
 pub mod account;
 pub mod data;
+pub mod notifications;
 pub mod pages;
 pub mod routing;
 pub mod users;
@@ -44,6 +45,7 @@ const NAV: &[(&str, &str, &str)] = &[
     ("backups", "/backups", "Backups"),
     ("registries", "/registries", "Registries"),
     ("audit", "/audit", "Audit Log"),
+    ("notifications", "/notifications", "Notifications"),
     ("users", "/users", "Users"),
     ("account", "/account", "Account"),
 ];
@@ -56,7 +58,7 @@ pub fn layout(ctx: &PageCtx, title: &str, body: impl IntoView + 'static) -> Stri
             matches!(ctx.role.as_str(), "owner" | "admin")
                 || !matches!(
                     *key,
-                    "users" | "proxy" | "certificates" | "registries" | "audit"
+                    "users" | "notifications" | "proxy" | "certificates" | "registries" | "audit"
                 )
         })
         .map(|(key, href, label)| {
