@@ -115,6 +115,7 @@ cargo deny check
 - [docs/databases-and-backups.md](docs/databases-and-backups.md): managed databases, backups, offsite storage, restore and disaster recovery
 - [docs/updating.md](docs/updating.md): update, rollback, uninstall, release signing
 - [docs/proxy.md](docs/proxy.md): reverse proxy limits, IP rules, header rules, error pages
+- [docs/api.md](docs/api.md): REST API, OpenAPI and WebSocket streams
 - [ARCHITECTURE.md](ARCHITECTURE.md): components, security boundaries, routing and deployment design
 - [SECURITY.md](SECURITY.md): threat model, hardening and how to report vulnerabilities
 - [PROGRESS.md](PROGRESS.md): implemented features, pending work and measured benchmarks

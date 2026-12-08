@@ -11,6 +11,7 @@ pub mod engine;
 pub mod error;
 pub mod internal;
 pub mod monitor;
+pub mod openapi;
 pub mod remote;
 pub mod service;
 pub mod state;
@@ -25,6 +26,7 @@ pub mod ui_users;
 pub mod users;
 pub mod webhook;
 pub mod worker_client;
+pub mod ws;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

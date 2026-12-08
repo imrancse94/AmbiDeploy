@@ -25,6 +25,7 @@ pub struct AuthUser {
     pub user: User,
     pub csrf: String,
     pub via_token: bool,
+    pub token_hash: Option<String>,
     pub session_hash: Option<String>,
     pub ip: Option<IpAddr>,
     /// Project id to project role; unused for administrators.
@@ -98,25 +99,41 @@ async fn resolve(parts: &Parts, state: &AppState) -> Result<AuthUser, ApiError> 
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
     {
-        let user = state
-            .db
-            .user_for_api_token(&sec::sha256_hex(tok.trim().as_bytes()))
-            .await?
-            .ok_or(ApiError::Unauthorized)?;
-        return Ok(AuthUser {
-            projects: memberships(state, &user).await?,
-            user,
-            csrf: String::new(),
-            via_token: true,
-            session_hash: None,
-            ip,
-        });
+        return from_token(state, sec::sha256_hex(tok.trim().as_bytes()), ip).await;
     }
     let sid = cookie_value(&parts.headers, SESSION_COOKIE).ok_or(ApiError::Unauthorized)?;
     if sid.len() > 128 {
         return Err(ApiError::Unauthorized);
     }
-    let hash = sec::sha256_hex(sid.as_bytes());
+    from_session(state, sec::sha256_hex(sid.as_bytes()), ip).await
+}
+
+async fn from_token(
+    state: &AppState,
+    hash: String,
+    ip: Option<IpAddr>,
+) -> Result<AuthUser, ApiError> {
+    let user = state
+        .db
+        .user_for_api_token(&hash)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
+    Ok(AuthUser {
+        projects: memberships(state, &user).await?,
+        user,
+        csrf: String::new(),
+        via_token: true,
+        token_hash: Some(hash),
+        session_hash: None,
+        ip,
+    })
+}
+
+async fn from_session(
+    state: &AppState,
+    hash: String,
+    ip: Option<IpAddr>,
+) -> Result<AuthUser, ApiError> {
     let (session, user) = state
         .db
         .get_session(&hash)
@@ -127,9 +144,20 @@ async fn resolve(parts: &Parts, state: &AppState) -> Result<AuthUser, ApiError> 
         user,
         csrf: session.csrf_token,
         via_token: false,
+        token_hash: None,
         session_hash: Some(hash),
         ip,
     })
+}
+
+/// The same credential checked again, with the user's current role and
+/// memberships. Long-lived connections call this.
+pub async fn revalidate(state: &AppState, u: &AuthUser) -> Result<AuthUser, ApiError> {
+    match (&u.token_hash, &u.session_hash) {
+        (Some(t), _) => from_token(state, t.clone(), u.ip).await,
+        (None, Some(s)) => from_session(state, s.clone(), u.ip).await,
+        (None, None) => Err(ApiError::Unauthorized),
+    }
 }
 
 /// JSON API extractor. Cookie-authenticated state-changing requests must

@@ -33,7 +33,7 @@ ambideploy-acme = { path = "crates/acme" }
 
 # runtime / web
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "fs", "signal", "sync", "time", "io-util", "process"] }
-axum = { version = "0.8.9", features = ["macros"] }
+axum = { version = "0.8.9", features = ["macros", "ws"] }
 tower = { version = "0.5", features = ["util", "limit", "timeout"] }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1"] }

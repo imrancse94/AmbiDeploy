@@ -964,9 +964,16 @@ async fn rotate_webhook(
     ))
 }
 
+async fn openapi(ApiUser(_): ApiUser) -> Json<Value> {
+    Json(crate::openapi::document())
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
+        .route("/openapi.json", get(openapi))
+        .route("/ws/deployments/{id}", get(crate::ws::deployment))
+        .route("/ws/monitoring", get(crate::ws::monitoring))
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))
