@@ -11,10 +11,10 @@ Last updated: 2026-12-07 (update, rollback, uninstall), version 0.1.0 (unrelease
 | Phase | Status |
 |---|---|
 | 1. Foundation | **Done.** Workspace, schema, migrations, security primitives |
-| 2. Docker engine | **Mostly done.** Privileged worker: images, BuildKit builds, Compose v2, volumes, image pruning. Not done: events beyond ingress, stats, terminal |
+| 2. Docker engine | **Mostly done.** Privileged worker: images, BuildKit builds, Compose v2, volumes, image pruning. Container log following and shells. Not done: events beyond ingress, stats |
 | 3. Pingora proxy | **Done.** Including rate and connection limits, in-flight limits, custom error pages, IP allow and deny lists, header rules. Not done: gRPC (HTTP/2 upstreams) |
 | 4. HTTPS and certificates | **Done, except a run against a real CA.** HTTPS listener, dynamic SNI, hot replacement, ACME HTTP-01/DNS-01 (Cloudflare), renewal, uploads, redirects. The ACME order flow has not yet run against Pebble or Let's Encrypt staging (see Pending) |
-| 5. Control plane | **Done for the vertical slice.** Two-factor authentication (TOTP, recovery codes, CLI reset). User management, API tokens, project-level permissions, OpenAPI (requests only), WebSocket deployment and monitoring streams. Not done: teams |
+| 5. Control plane | **Done for the vertical slice.** Two-factor authentication (TOTP, recovery codes, CLI reset). User management, API tokens, project-level permissions, OpenAPI (requests only), WebSocket deployment, container log and monitoring streams, administrator terminal. Not done: teams |
 | 6. Dashboard | **Partial.** SSR pages work with real data. Not done: WASM hydration, live WebSocket logs, terminal, monitoring charts |
 | 7. Deployment engine | **Done.** Image, Git (Dockerfile), pasted Dockerfile and Compose sources; registry and Git credentials; volumes; GitHub, GitLab and CI deploy webhooks; zero-downtime switching and rollback. Not done: GitHub App integration, branch and commit browsing in the UI, buildpacks (no Dockerfile) |
 | 8. Databases and backup | **Done.** PostgreSQL, MySQL, MariaDB, Redis, Valkey, MongoDB; encrypted dumps, schedules, retention, S3-compatible offsite copies, verify, restore with safety backup; control-plane backup and `ambideploy backup`/`restore`. Not done: application volume backups |
@@ -291,8 +291,8 @@ Last updated: 2026-12-07 (update, rollback, uninstall), version 0.1.0 (unrelease
 - `update` against a real GitHub release; socket-handover proxy upgrade;
   Docker Compose update automation.
 - Teams (permissions are per project and per user).
-- Response schemas in the OpenAPI document; container log following and
-  terminal (needs streaming in the worker); live updates in the dashboard
+- Response schemas in the OpenAPI document; a terminal screen in the
+  dashboard or CLI; live updates in the dashboard
   beyond the deployment page's auto-refresh (needs WASM).
 - Monitoring history and alerts, Docker stats and event-driven container
   reconciliation (for example, container IP changes).
@@ -305,7 +305,7 @@ Last updated: 2026-12-07 (update, rollback, uninstall), version 0.1.0 (unrelease
 ## Tests
 
 `AMBIDEPLOY_DOCKER_TESTS=1 AMBIDEPLOY_NETWORK_TESTS=1 cargo test --workspace`
-passes all 172 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
+passes all 173 tests, and fmt, clippy (`-D warnings`), `cargo audit` and
 `cargo deny check` also pass (2026-12-08). With `AMBIDEPLOY_DB_TEST_ENGINES=all`,
 the database test covers all six engines (last run for Phase 8).
 
@@ -316,7 +316,7 @@ the database test covers all six engines (last run for Phase 8).
 | proxy end-to-end (Pingora against real backends, real TLS handshakes, HTTP/2, IP rules, rate limits, header rules) | 27 |
 | proxy end-to-end limits / deny list (in-flight, connection rate, custom pages; refusal before TLS) | 1 / 1 |
 | api unit / integration auth / TLS / sources and webhooks / domain settings | 12 / 9 / 4 / 6 / 1 |
-| api engine against real Docker (Dockerfile app, Compose app) | 2 |
+| api engine against real Docker (Dockerfile app, Compose app, log following and terminal) | 3 |
 | api databases and backups against real Docker / S3 client / dashboard pages | 1 / 1 / 1 |
 | acme (directories; Cloudflare client against a local mock API) | 3 |
 | api two-factor (enrollment, sign-in, replay, recovery codes, rate limit) | 2 |

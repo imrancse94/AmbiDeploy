@@ -107,6 +107,11 @@ AmbiDeploy defends against:
   inside its wildcard), attach a shared credential to an application, or
   change the repository or registry host of one that has it.
 
+**Container terminal**
+- Owners and administrators only; the worker opens a shell only in labelled
+  containers, without extra privileges. Access is rechecked while it is open.
+  Sessions are audited, their content is not.
+
 **Web hardening**
 - Headers: CSP `default-src 'self'` with no inline scripts,
   `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,

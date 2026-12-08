@@ -974,6 +974,8 @@ pub fn router() -> Router<AppState> {
         .route("/openapi.json", get(openapi))
         .route("/ws/deployments/{id}", get(crate::ws::deployment))
         .route("/ws/monitoring", get(crate::ws::monitoring))
+        .route("/ws/containers/{id}/logs", get(crate::ws::container_logs))
+        .route("/ws/containers/{id}/terminal", get(crate::ws::terminal))
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))

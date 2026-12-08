@@ -97,6 +97,8 @@ const OPERATIONS: &[(&str, &str, &str, &str)] = &[
     ("get", "/audit", "Audit log (administrators)", ""),
     ("get", "/ws/deployments/{id}", "WebSocket: deployment log lines and status", ""),
     ("get", "/ws/monitoring", "WebSocket: server figures every 5 seconds", ""),
+    ("get", "/ws/containers/{id}/logs", "WebSocket: follow a container's log", ""),
+    ("get", "/ws/containers/{id}/terminal", "WebSocket: shell in a container (administrators)", ""),
 ];
 
 const APP: &str = "project_id:s name:s source_type:s image:s registry_id:s git_url:s git_branch:s git_credential_id:s build_context:s dockerfile_path:s dockerfile:s build_args:o compose:s compose_file:s compose_service:s auto_deploy:b internal_port:i! replicas:i cpu_limit_millis:i memory_limit_mb:i health_check_path:s restart_policy:s";

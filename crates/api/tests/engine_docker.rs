@@ -482,3 +482,197 @@ async fn engine_deploys_compose_app_and_routes_the_service() {
     ]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn ws_connect(addr: std::net::SocketAddr, path: &str, auth: &str) -> Result<Socket, u16> {
+    use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+    let mut req = format!("ws://{addr}{path}").into_client_request().unwrap();
+    req.headers_mut()
+        .insert("authorization", auth.parse().unwrap());
+    match tokio_tungstenite::connect_async(req).await {
+        Ok((s, _)) => Ok(s),
+        Err(Error::Http(r)) => Err(r.status().as_u16()),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Read frames until the collected text contains `needle`.
+async fn read_until(s: &mut Socket, needle: &str) -> String {
+    use futures_util::StreamExt;
+    let mut seen = String::new();
+    while !seen.contains(needle) {
+        let msg = tokio::time::timeout(Duration::from_secs(20), s.next())
+            .await
+            .unwrap_or_else(|_| panic!("no '{needle}' in: {seen}"));
+        match msg {
+            Some(Ok(m)) if !m.is_close() => seen.push_str(&String::from_utf8_lossy(&m.into_data())),
+            other => panic!("ended ({other:?}) before '{needle}': {seen}"),
+        }
+    }
+    seen
+}
+
+#[tokio::test]
+async fn container_log_follow_and_terminal() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    if !enabled() {
+        eprintln!("skipped: set AMBIDEPLOY_DOCKER_TESTS=1");
+        return;
+    }
+    let (st, dir) = setup("term").await;
+    let auth = admin(&st).await;
+    let (_, p) = call(
+        &st,
+        "POST",
+        "/api/v1/projects",
+        Some(json!({"name": "itest-term"})),
+        &auth,
+    )
+    .await;
+    let pid = p["data"]["id"].as_str().unwrap().to_string();
+    let (s, a) = call(
+        &st,
+        "POST",
+        "/api/v1/applications",
+        Some(json!({
+            "project_id": pid, "name": "shell", "source_type": "dockerfile", "internal_port": 80,
+            "dockerfile": "FROM busybox:1.36\nCMD echo hello-from-container; exec httpd -f -p 80\n"
+        })),
+        &auth,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{a}");
+    let app = a["data"]["id"].as_str().unwrap().to_string();
+    let (status, logs) = deploy(&st, &auth, &app).await;
+    assert_eq!(status, "SUCCESS", "{logs}");
+    let current = st.db.get_application(&app).await.unwrap().unwrap();
+    let id = st
+        .db
+        .list_containers(&current.current_deployment_id.unwrap())
+        .await
+        .unwrap()
+        .remove(0)
+        .container_id;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = router(st.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+
+    let logs_path = format!("/api/v1/ws/containers/{id}/logs");
+    let mut s = ws_connect(addr, &logs_path, &auth).await.unwrap();
+    read_until(&mut s, "hello-from-container").await;
+
+    // A project developer may read logs but not open a shell.
+    let h = hash_password("correct-horse-battery").unwrap();
+    let dev = st.db.create_user("dev", &h, "developer").await.unwrap().id;
+    let raw = format!("ambi_{}", random_token(32));
+    st.db
+        .create_api_token(
+            &dev,
+            "t",
+            &ambideploy_security::sha256_hex(raw.as_bytes()),
+            None,
+        )
+        .await
+        .unwrap();
+    let dev_auth = format!("Bearer {raw}");
+    assert_eq!(
+        ws_connect(addr, &logs_path, &dev_auth).await.err(),
+        Some(404)
+    );
+    st.db
+        .set_project_member(&pid, &dev, "developer")
+        .await
+        .unwrap();
+    assert!(ws_connect(addr, &logs_path, &dev_auth).await.is_ok());
+    let term = format!("/api/v1/ws/containers/{id}/terminal");
+    assert_eq!(ws_connect(addr, &term, &dev_auth).await.err(), Some(403));
+    let other = "/api/v1/ws/containers/not-managed/terminal";
+    assert_eq!(ws_connect(addr, other, &auth).await.err(), Some(404));
+
+    let mut t = ws_connect(addr, &term, &auth).await.unwrap();
+    t.send(Message::Text(r#"{"resize":[132,40]}"#.into()))
+        .await
+        .unwrap();
+    // The marker is computed, so it cannot come from the echoed command.
+    t.send(Message::Binary(
+        "sleep 1; echo r$((6*7)); stty size\n".into(),
+    ))
+    .await
+    .unwrap();
+    read_until(&mut t, "40 132").await;
+    assert!(docker(&["top", &id]).contains("/bin/sh"));
+    t.close(None).await.unwrap();
+    // Closing ends the shell inside the container.
+    let mut shells = String::new();
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        shells = docker(&["top", &id]);
+        if !shells.contains("/bin/sh\n") && !shells.ends_with("/bin/sh") {
+            break;
+        }
+    }
+    assert!(
+        !shells.ends_with("/bin/sh") && !shells.contains("/bin/sh\n"),
+        "{shells}"
+    );
+    for _ in 0..20 {
+        if st
+            .db
+            .list_audit(20)
+            .await
+            .unwrap()
+            .iter()
+            .any(|a| a.action == "container.terminal_close")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let actions: Vec<String> = st
+        .db
+        .list_audit(20)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.action)
+        .collect();
+    assert!(
+        actions.iter().any(|a| a == "container.terminal_open"),
+        "{actions:?}"
+    );
+    assert!(
+        actions.iter().any(|a| a == "container.terminal_close"),
+        "{actions:?}"
+    );
+
+    let (s, v) = call(
+        &st,
+        "DELETE",
+        &format!("/api/v1/applications/{app}"),
+        None,
+        &auth,
+    )
+    .await;
+    assert!(s.is_success(), "{v}");
+    for img in docker(&[
+        "images",
+        "-q",
+        "--filter",
+        &format!("label=io.ambideploy.app={app}"),
+    ])
+    .lines()
+    {
+        docker(&["image", "rm", "-f", img]);
+    }
+    docker(&[
+        "network",
+        "rm",
+        &ambideploy_core::worker_api::project_network(&pid),
+    ]);
+    let _ = std::fs::remove_dir_all(dir);
+}

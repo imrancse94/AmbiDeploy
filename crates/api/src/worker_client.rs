@@ -344,3 +344,44 @@ fn enc(s: &str) -> String {
         })
         .collect()
 }
+
+/// A WebSocket to the worker (log following and shells).
+pub type WorkerSocket = tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>;
+
+impl WorkerClient {
+    pub async fn follow_logs(&self, id: &str) -> Result<WorkerSocket, WorkerClientError> {
+        self.open_socket(&format!("/v1/containers/{}/follow", enc(id)))
+            .await
+    }
+
+    pub async fn shell(&self, id: &str) -> Result<WorkerSocket, WorkerClientError> {
+        self.open_socket(&format!("/v1/containers/{}/shell", enc(id)))
+            .await
+    }
+
+    async fn open_socket(&self, path: &str) -> Result<WorkerSocket, WorkerClientError> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let fail = |e: String| WorkerClientError::Decode(format!("worker session: {e}"));
+        let mut req = format!("ws://ambideploy.internal{path}")
+            .into_client_request()
+            .map_err(|e| fail(e.to_string()))?;
+        req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", self.token)
+                .parse()
+                .map_err(|_| fail("bad token".into()))?,
+        );
+        let open = async {
+            let stream = tokio::net::UnixStream::connect(&self.socket)
+                .await
+                .map_err(|e| fail(e.to_string()))?;
+            tokio_tungstenite::client_async(req, stream)
+                .await
+                .map(|(s, _)| s)
+                .map_err(|e| fail(e.to_string()))
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(15), open)
+            .await
+            .map_err(|_| fail("timed out".into()))?
+    }
+}

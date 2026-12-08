@@ -33,11 +33,11 @@ hex.workspace = true
 futures-util.workspace = true
 rusty-s3.workspace = true
 url.workspace = true
+tokio-tungstenite.workspace = true
 hyper-rustls.workspace = true
 hyper-util.workspace = true
 
 [dev-dependencies]
-tokio-tungstenite = "0.29"
 sqlx.workspace = true
 ambideploy-worker.workspace = true
 tower = { workspace = true }

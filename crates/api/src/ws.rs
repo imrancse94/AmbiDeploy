@@ -1,4 +1,5 @@
-//! WebSocket streams: deployment progress and server monitoring.
+//! WebSocket streams: deployment progress, container logs, the container
+//! terminal and server monitoring.
 //!
 //! Clients authenticate like the REST API (session cookie or bearer token).
 //! A browser on another origin is refused, streams are limited per user and
@@ -16,11 +17,14 @@ use axum::response::Response;
 use serde_json::{Value, json};
 
 use ambideploy_core::model::DeploymentStatus;
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::Message as WorkerMessage;
 
 use crate::access;
 use crate::auth::{self, ApiUser, AuthUser};
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::worker_client::WorkerSocket;
 
 const MAX_PER_USER: usize = 8;
 const MAX_TOTAL: usize = 128;
@@ -215,4 +219,170 @@ pub async fn monitoring(
                 }
             }
         }))
+}
+
+/// The container's name, if the user may see it: administrators any managed
+/// container, members those of their applications.
+async fn container(st: &AppState, u: &AuthUser, id: &str) -> Result<String, ApiError> {
+    let mine = access::visible_apps_filter(st, u).await?;
+    st.worker
+        .list(None)
+        .await
+        .map_err(|e| ApiError::Unavailable(e.to_string()))?
+        .into_iter()
+        .find(|c| c.id == id || c.name == id)
+        .filter(|c| {
+            mine.as_ref()
+                .is_none_or(|m| c.app_id.as_ref().is_some_and(|a| m.contains(a)))
+        })
+        .map(|c| c.name)
+        .ok_or(ApiError::NotFound)
+}
+
+/// `{"type":"log","line"}` for the last lines and everything new.
+pub async fn container_logs(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let slot = admit(&headers, &u)?;
+    container(&st, &u, &id).await?;
+    let worker = st
+        .worker
+        .follow_logs(&id)
+        .await
+        .map_err(|e| ApiError::Unavailable(e.to_string()))?;
+    Ok(ws
+        .max_message_size(4096)
+        .on_upgrade(move |socket| async move {
+            let _slot = slot;
+            stream_logs(st, u, id, worker, socket).await;
+        }))
+}
+
+async fn stream_logs(
+    st: AppState,
+    mut user: AuthUser,
+    id: String,
+    mut worker: WorkerSocket,
+    mut socket: WebSocket,
+) {
+    let mut recheck = tokio::time::interval(RECHECK);
+    loop {
+        tokio::select! {
+            _ = recheck.tick() => {
+                let ok = match auth::revalidate(&st, &user).await {
+                    Ok(fresh) => {
+                        user = fresh;
+                        container(&st, &user, &id).await.is_ok()
+                    }
+                    Err(_) => false,
+                };
+                if !ok {
+                    return close(socket, CLOSE_POLICY, "access ended").await;
+                }
+            }
+            line = worker.next() => match line {
+                Some(Ok(WorkerMessage::Text(t))) => {
+                    let v = json!({ "type": "log", "line": t.as_str() });
+                    if !send(&mut socket, &v).await {
+                        return;
+                    }
+                }
+                Some(Ok(WorkerMessage::Close(_))) | None | Some(Err(_)) => {
+                    return close(socket, 1000, "log ended").await;
+                }
+                Some(Ok(_)) => {}
+            },
+            msg = socket.recv() => match msg {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return,
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+}
+
+/// A shell in a container, for owners and administrators only. Binary frames
+/// are terminal bytes; a text frame `{"resize":[cols,rows]}` sets the size.
+/// Opening and closing are audited; what is typed is not recorded.
+pub async fn terminal(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    u.require_admin()?;
+    let slot = admit(&headers, &u)?;
+    let name = container(&st, &u, &id).await?;
+    let worker = st
+        .worker
+        .shell(&id)
+        .await
+        .map_err(|e| ApiError::Unavailable(e.to_string()))?;
+    audit_terminal(&st, &u, "container.terminal_open", &name).await;
+    Ok(ws
+        .max_message_size(64 * 1024)
+        .on_upgrade(move |socket| async move {
+            let _slot = slot;
+            relay_terminal(&st, u.clone(), worker, socket).await;
+            audit_terminal(&st, &u, "container.terminal_close", &name).await;
+        }))
+}
+
+async fn audit_terminal(st: &AppState, u: &AuthUser, action: &str, container: &str) {
+    let _ = st
+        .db
+        .audit(
+            Some(&u.user.id),
+            action,
+            Some(container),
+            u.ip_string().as_deref(),
+            None,
+        )
+        .await;
+}
+
+async fn relay_terminal(
+    st: &AppState,
+    mut user: AuthUser,
+    mut worker: WorkerSocket,
+    mut socket: WebSocket,
+) {
+    let mut recheck = tokio::time::interval(RECHECK);
+    let reason = loop {
+        tokio::select! {
+            _ = recheck.tick() => match auth::revalidate(st, &user).await {
+                Ok(fresh) if fresh.is_admin() => user = fresh,
+                _ => break (CLOSE_POLICY, "access ended"),
+            },
+            out = worker.next() => match out {
+                Some(Ok(WorkerMessage::Binary(b))) => {
+                    let sent = tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::Binary(b)));
+                    if !matches!(sent.await, Ok(Ok(()))) {
+                        break (1001, "client too slow");
+                    }
+                }
+                Some(Ok(WorkerMessage::Close(_))) | None | Some(Err(_)) => {
+                    break (1000, "session ended");
+                }
+                Some(Ok(_)) => {}
+            },
+            msg = socket.recv() => {
+                let forward = match msg {
+                    Some(Ok(Message::Binary(b))) => WorkerMessage::Binary(b),
+                    Some(Ok(Message::Text(t))) => WorkerMessage::Text(t.as_str().into()),
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break (1000, "closed"),
+                };
+                if worker.send(forward).await.is_err() {
+                    break (1000, "session ended");
+                }
+            }
+        }
+    };
+    let _ = tokio::time::timeout(SEND_TIMEOUT, worker.close(None)).await;
+    close(socket, reason.0, reason.1).await;
 }

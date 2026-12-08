@@ -9,6 +9,7 @@ pub mod build;
 pub mod compose;
 pub mod database;
 pub mod docker;
+pub mod session;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -40,6 +41,7 @@ pub struct WorkerState {
     pub build: Arc<build::BuildEnv>,
     /// Bounds concurrent builds (CPU and disk heavy).
     pub build_slots: Arc<tokio::sync::Semaphore>,
+    pub sessions: session::Limits,
 }
 
 /// Stream a long-running operation as newline-delimited JSON events. The
@@ -118,6 +120,7 @@ impl WorkerState {
             token: Arc::new(token),
             build: Arc::new(build),
             build_slots: Arc::new(tokio::sync::Semaphore::new(build_slots.clamp(1, 8))),
+            sessions: session::Limits::default(),
         }
     }
 }
@@ -213,6 +216,8 @@ pub fn router(state: WorkerState) -> Router {
             post(|State(s): State<WorkerState>, Json(r): Json<PullRequest>| async move { s.docker.pull(&r).await.map(Json) }),
         )
         .route("/v1/builds", post(build_handler))
+        .route("/v1/containers/{id}/follow", get(session::follow_logs))
+        .route("/v1/containers/{id}/shell", get(session::shell))
         .route("/v1/compose", post(compose_handler))
         .route(
             "/v1/images/prune",
