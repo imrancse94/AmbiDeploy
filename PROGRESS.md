@@ -488,6 +488,6 @@ The installer now serves the dashboard on HTTPS :8443, creates the `admin`
 owner with a random password and prints both. Verified on a fresh Ubuntu
 24.04 arm64 VM with a locally built binary: install, HTTPS login from the
 host with the printed password, and a second run keeping the account.
-**Not verified:** AMD64, `--domain`, and the download command, which needs the
-repository public and a `v0.1.0` release (the release workflow has never run
-on GitHub).
+Release `v0.1.0` is published; the README's download command was then run on
+a fresh arm64 VM (checksum verified, install, HTTPS login). **Not verified:**
+AMD64 install, `--domain`, and `ambideploy update` from this release.

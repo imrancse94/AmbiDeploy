@@ -44,9 +44,6 @@ dashboard address (`https://<server-ip>:8443`, self-signed certificate) with
 the username `admin` and a random password. Change it under **Account**.
 Details, options and the Docker Compose alternative: [INSTALL.md](INSTALL.md).
 
-The command downloads from this repository's releases, so it works once the
-repository is public and version `v0.1.0` has been released.
-
 ## Deploy an application
 
 In the dashboard:
