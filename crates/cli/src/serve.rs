@@ -82,6 +82,33 @@ pub fn proxy(cfg: Config) -> Result<(), String> {
     server.run_forever()
 }
 
+/// The proxy of a remote server, configured through the agent's socket.
+pub fn agent_proxy(dir: &std::path::Path, http_port: u16, https_port: u16) -> Result<(), String> {
+    use ambideploy_api::agent_proxy::{SOCKET, TOKEN};
+    let token = std::fs::read_to_string(dir.join(TOKEN)).map_err(|e| {
+        format!(
+            "{}: {e} (start `ambideploy agent run --docker` first)",
+            dir.join(TOKEN).display()
+        )
+    })?;
+    let mut cfg = Config::default().proxy;
+    cfg.http_listen = std::net::SocketAddr::from(([0, 0, 0, 0], http_port));
+    cfg.https_listen = std::net::SocketAddr::from(([0, 0, 0, 0], https_port));
+    // Upstreams here are container addresses, never this host's services.
+    cfg.allow_loopback_upstreams = false;
+    let sync = SyncConfig {
+        socket: dir.join(SOCKET),
+        token: token.trim().to_string(),
+        cache_file: dir.join("routes.json"),
+        tls_cache_file: dir.join("tls.json"),
+    };
+    let state = ProxyState::new(cfg);
+    ambideploy_proxy::sync::load_cache(&state, &sync.cache_file);
+    ambideploy_proxy::sync::load_tls_cache(&state, &sync.tls_cache_file);
+    tracing::info!(http_port, https_port, "pingora proxy starting");
+    build_server(state, Some(sync), None).run_forever()
+}
+
 fn runtime(threads: usize) -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)

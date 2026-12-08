@@ -470,7 +470,7 @@ pub fn apps(
         let server_select = (!servers.is_empty()).then(|| {
             let servers = servers.clone();
             view! {
-                <div class="field"><label>"Runs on (remote servers: no domains yet)"</label>
+                <div class="field"><label>"Runs on"</label>
                     <select name="server_id"><option value="">"this server"</option>
                     {servers.into_iter().map(|(id, n)| view! { <option value=id>{n}</option> }).collect_view()}</select>
                 </div>

@@ -40,7 +40,7 @@ pub fn servers(ctx: &PageCtx, rows: Vec<ServerRow>) -> String {
         "Servers",
         view! {
             <div class="card">
-                <p class="muted">"Image applications can run on a joined server whose agent was started with --docker. Domains for them are not supported yet."</p>
+                <p class="muted">"Image applications can run on a joined server whose agent was started with --docker. For their domains, point DNS at that server and run its proxy (see the agents documentation)."</p>
                 <table>
                     <thead><tr><th>"Name"</th><th>"State"</th><th>"Last seen"</th><th>"Reported"</th><th></th></tr></thead>
                     <tbody>{list}</tbody>

@@ -274,7 +274,7 @@ async fn engine_builds_dockerfile_app_with_volume_and_redeploys() {
     }
 
     // The route points at the running replicas.
-    let routes = st.db.desired_routes().await.unwrap();
+    let routes = st.db.desired_routes(None).await.unwrap();
     assert!(routes.is_empty(), "no domain yet");
 
     // A rollback to the first deployment reuses its image without building.
@@ -412,7 +412,7 @@ async fn engine_deploys_compose_app_and_routes_the_service() {
     let (status, logs) = deploy(&st, &auth, &app).await;
     assert_eq!(status, "SUCCESS", "{logs}");
     assert!(logs.contains("$ docker compose up"), "{logs}");
-    let routes = st.db.desired_routes().await.unwrap();
+    let routes = st.db.desired_routes(None).await.unwrap();
     let r = routes
         .iter()
         .find(|r| r.domain == "stack.localhost")
@@ -445,7 +445,7 @@ async fn engine_deploys_compose_app_and_routes_the_service() {
         &format!("label=io.ambideploy.app={app}"),
     ]);
     assert_eq!(cache_before, cache_after);
-    let routes = st.db.desired_routes().await.unwrap();
+    let routes = st.db.desired_routes(None).await.unwrap();
     let r = routes
         .iter()
         .find(|r| r.domain == "stack.localhost")

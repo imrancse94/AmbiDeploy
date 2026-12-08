@@ -1392,7 +1392,8 @@ Done (verified): foundation, privileged worker for image apps, Pingora HTTP prox
 OpenAPI (`crates/api/src/openapi.rs`: add every new route there, a test enforces it) and WebSocket streams and the administrator terminal (`crates/api/src/ws.rs`, `crates/worker/src/session.rs`, docs/api.md), notifications (`crates/api/src/notifications.rs`, outbox fed from database state; docs/notifications.md).
 Phase 9 step 1: agent enrollment, mTLS and heartbeat (`crates/api/src/{agents,agent_client}.rs`, `crates/security/src/pki.rs`, docs/agents.md).
 Phase 9 step 2: image deployment to a server (`crates/api/src/{tunnel,agent_exec}.rs`; engine code uses `state.worker_for(app)`, never `state.worker`, for application containers).
-Next: Phase 9 step 3 (proxy on that server). ACME end to end against a real CA is still unverified (Pebble containers were blocked here).
+Phase 9 step 3: per-server proxy (`crates/api/src/{edge,agent_proxy}.rs`, `ambideploy agent proxy`; `desired_routes(server)` splits routes by server).
+Next: test multi-server between two real machines; then monitoring history and volume backups. ACME end to end against a real CA is still unverified (Pebble containers were blocked here).
 
 Working notes:
 

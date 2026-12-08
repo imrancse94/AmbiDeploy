@@ -270,6 +270,18 @@ enum AgentCmd {
         docker: bool,
         #[arg(long, default_value = "/var/run/docker.sock")]
         docker_socket: PathBuf,
+        /// Where `agent proxy` gets its configuration from (with --docker)
+        #[arg(long, default_value = "/opt/ambideploy/agent-proxy")]
+        proxy_dir: PathBuf,
+    },
+    /// Run this server's reverse proxy for applications deployed to it
+    Proxy {
+        #[arg(long, default_value = "/opt/ambideploy/agent-proxy")]
+        dir: PathBuf,
+        #[arg(long, default_value_t = 80)]
+        http_port: u16,
+        #[arg(long, default_value_t = 443)]
+        https_port: u16,
     },
 }
 
@@ -431,6 +443,16 @@ fn reset_password(cfg: &Config, username: &str) -> Result<String, String> {
 }
 
 fn agent(cmd: AgentCmd) -> Result<(), String> {
+    // Pingora runs its own runtime, so this one cannot be inside another.
+    if let AgentCmd::Proxy {
+        dir,
+        http_port,
+        https_port,
+    } = &cmd
+    {
+        init_tracing();
+        return serve::agent_proxy(dir, *http_port, *https_port);
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -446,6 +468,7 @@ fn agent(cmd: AgentCmd) -> Result<(), String> {
                 dir,
                 docker,
                 docker_socket,
+                proxy_dir,
             } => {
                 init_tracing();
                 let executor = if docker {
@@ -453,8 +476,19 @@ fn agent(cmd: AgentCmd) -> Result<(), String> {
                 } else {
                     None
                 };
+                if docker {
+                    let (agent_dir, proxy_dir) = (dir.clone(), proxy_dir);
+                    tokio::spawn(async move {
+                        if let Err(e) =
+                            ambideploy_api::agent_proxy::serve(agent_dir, proxy_dir).await
+                        {
+                            tracing::error!(error = %e, "proxy relay failed");
+                        }
+                    });
+                }
                 ambideploy_api::agent_client::run(&dir, executor).await
             }
+            AgentCmd::Proxy { .. } => unreachable!("handled above"),
         }
     })
 }

@@ -463,7 +463,19 @@ async fn pipeline(ctx: &mut Ctx<'_>, app: &Application) -> Result<(), Outcome> {
         state.db.set_containers_state(p, "draining").await?;
     }
     let version = state.publish_routes().await?;
-    if state.wait_proxy_ack(version, Duration::from_secs(15)).await {
+    if let Some(server) = &app.server_id {
+        let wanted = crate::edge::routes(state, server).await?.version;
+        let applied = state
+            .edges
+            .wait_routes(server, wanted, Duration::from_secs(15))
+            .await;
+        ctx.log(if applied {
+            "the server's proxy switched to the new containers"
+        } else {
+            "the server's proxy has not confirmed the switch (is it running?)"
+        })
+        .await;
+    } else if state.wait_proxy_ack(version, Duration::from_secs(15)).await {
         ctx.log(format!("proxy switched to routing table v{version}"))
             .await;
     } else {

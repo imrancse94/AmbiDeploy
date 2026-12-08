@@ -156,6 +156,7 @@ dependencies = [
  "ambideploy-core",
  "ambideploy-dashboard",
  "ambideploy-database",
+ "ambideploy-proxy",
  "ambideploy-security",
  "ambideploy-worker",
  "async-trait",

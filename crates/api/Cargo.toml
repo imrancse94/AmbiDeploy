@@ -43,6 +43,6 @@ hyper-util.workspace = true
 [dev-dependencies]
 sqlx.workspace = true
 ambideploy-worker.workspace = true
-tower = { workspace = true }
+ambideploy-proxy.workspace = true
 rcgen.workspace = true
 bollard.workspace = true

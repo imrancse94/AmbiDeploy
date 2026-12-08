@@ -150,7 +150,7 @@ pub async fn join(code: &str, dir: &Path) -> Result<(), String> {
     store(dir, &key, &cert)
 }
 
-async fn call(dir: &Path, path: &str, body: &impl Serialize) -> Result<Bytes, String> {
+pub(crate) async fn call(dir: &Path, path: &str, body: &impl Serialize) -> Result<Bytes, String> {
     let identity = read(dir, IDENTITY)?;
     post(
         &format!("{}{path}", read(dir, URL)?.trim()),

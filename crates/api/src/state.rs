@@ -21,6 +21,10 @@ pub struct Inner {
     pub worker: WorkerClient,
     /// Work queued for remote agents.
     pub agents: crate::tunnel::Hub,
+    /// Remote servers' proxies.
+    pub edges: crate::edge::Edges,
+    /// Bumped whenever routes may have changed.
+    pub routes_changed: watch::Sender<u64>,
     /// Latest persisted route snapshot version.
     pub routes_tx: watch::Sender<u64>,
     /// Highest version the proxy has fetched (acknowledgement for switching).
@@ -48,7 +52,7 @@ impl AppState {
     /// Rebuild the desired route set from SQLite, validate it exactly as the
     /// proxy will, persist a new version if it changed and notify the proxy.
     pub async fn publish_routes(&self) -> ApiResult<u64> {
-        let mut routes = self.db.desired_routes().await?;
+        let mut routes = self.db.desired_routes(None).await?;
         if let Some(r) = self.system_route() {
             routes.push(r);
         }
@@ -72,6 +76,8 @@ impl AppState {
                 false
             }
         });
+        // Remote servers' routes are not in the local snapshot.
+        self.routes_changed.send_modify(|n| *n = n.wrapping_add(1));
         Ok(snap.version)
     }
 

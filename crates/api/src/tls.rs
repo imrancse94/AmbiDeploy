@@ -458,6 +458,18 @@ impl Http01Responder for ProxyResponder {
             .wait_seen(generation, PROXY_ACK_TIMEOUT)
             .await
         {
+            // A name served by a remote proxy is validated there. If that proxy
+            // is not running, the CA's check fails and says so.
+            for server in self.state.edges.live() {
+                if !self
+                    .state
+                    .edges
+                    .wait_challenge(&server, token, PROXY_ACK_TIMEOUT)
+                    .await
+                {
+                    tracing::warn!(%server, "a remote proxy did not confirm the challenge");
+                }
+            }
             Ok(())
         } else {
             Err(AcmeError::Challenge(

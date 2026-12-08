@@ -5,11 +5,13 @@
 pub mod access;
 pub mod agent_client;
 pub mod agent_exec;
+pub mod agent_proxy;
 pub mod agents;
 pub mod api_v1;
 pub mod auth;
 pub mod backup;
 pub mod databases;
+pub mod edge;
 pub mod engine;
 pub mod error;
 pub mod internal;
@@ -124,6 +126,8 @@ pub async fn make_state(
         db,
         worker: WorkerClient::new(cfg.worker.socket.clone(), opts.worker_token),
         agents: Default::default(),
+        edges: Default::default(),
+        routes_changed: watch::channel(0).0,
         routes_tx: watch::channel(latest).0,
         proxy_seen: watch::channel(0).0,
         engine_wake: Notify::new(),

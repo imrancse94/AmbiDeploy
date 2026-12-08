@@ -595,15 +595,7 @@ pub async fn add_domain(
     app_id: &str,
     input: DomainInput,
 ) -> ApiResult<Domain> {
-    if access::app_write(state, u, app_id)
-        .await?
-        .server_id
-        .is_some()
-    {
-        return Err(ApiError::BadRequest(
-            "domains are not supported yet for applications on a remote server".into(),
-        ));
-    }
+    let app = access::app_write(state, u, app_id).await?;
     if input.redirect_https && !input.ssl_enabled {
         return Err(ApiError::BadRequest(
             "redirect_https requires ssl_enabled".into(),
@@ -611,6 +603,21 @@ pub async fn add_domain(
     }
     let pattern = HostPattern::parse(&input.domain)?;
     access::check_domain_claim(state, u, &pattern.as_string()).await?;
+    // DNS points a hostname at one server, so all its paths must live there.
+    let host = pattern.as_string();
+    let apps = state.db.list_applications(None).await?;
+    let elsewhere = state.db.list_domains(None).await?.into_iter().any(|d| {
+        d.domain == host
+            && apps
+                .iter()
+                .any(|a| a.id == d.app_id && a.server_id != app.server_id)
+    }) || (app.server_id.is_some()
+        && state.system_route().is_some_and(|r| r.domain == host));
+    if elsewhere {
+        return Err(ApiError::Conflict(format!(
+            "{host} is already routed on another server"
+        )));
+    }
     let path = normalize_path_prefix(&input.path_prefix)?;
     let d = state
         .db

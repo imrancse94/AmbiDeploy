@@ -25,8 +25,9 @@ Rust, with its own reverse proxy built on [Cloudflare Pingora](https://github.co
 >   locally signed releases; no public release exists yet)
 >
 > Automatic certificate issuance has not yet been run against a real CA.
-> Multi-server support is **partial**: image applications can be deployed to
-> remote agents, but domains and a proxy there are not implemented yet.
+> Multi-server support is **partial**: image applications and their domains
+> work on remote servers; other sources, logs and monitoring there do not.
+> It has not been tested between two real machines.
 > [PROGRESS.md](PROGRESS.md) lists exactly what is done and what is pending.
 
 ## Install on a VPS (one command)

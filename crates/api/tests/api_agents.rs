@@ -230,13 +230,33 @@ async fn deploy_through_an_agent() {
     )
     .await
     .unwrap();
-    // Domains are refused: no proxy runs over there yet.
-    let domain = serde_json::from_value(json!({"domain": "web.example.com"})).unwrap();
+    let (http, relay) = start_remote_proxy(dir.clone()).await;
+    let domain = |d: &str| serde_json::from_value(json!({"domain": d})).unwrap();
+    ambideploy_api::service::add_domain(&st, &u, &app.id, domain("web.example.com"))
+        .await
+        .unwrap();
+    // One hostname cannot be split between servers.
+    let local = st
+        .db
+        .create_application(&ambideploy_database::repo::NewApplication::image(
+            &project.id,
+            "here",
+            "nginx:1",
+            80,
+        ))
+        .await
+        .unwrap();
+    let mut split: serde_json::Value = json!({"domain": "web.example.com"});
+    split["path_prefix"] = json!("/api");
+    let split = serde_json::from_value(split).unwrap();
     assert!(
-        ambideploy_api::service::add_domain(&st, &u, &app.id, domain)
+        ambideploy_api::service::add_domain(&st, &u, &local.id, split)
             .await
             .is_err()
     );
+    ambideploy_api::service::add_domain(&st, &u, &local.id, domain("here.example.com"))
+        .await
+        .unwrap();
 
     tokio::spawn(ambideploy_api::engine::run(st.clone()));
     let d = ambideploy_api::service::enqueue_for_app(&st, &app, "manual", None, None, None)
@@ -252,6 +272,35 @@ async fn deploy_through_an_agent() {
     }
     assert_eq!(status, "SUCCESS");
     assert_eq!(*seen.lock().unwrap(), ["run hello"]);
+    let log = st.db.deployment_logs_after(&d.id, 0, 200).await.unwrap();
+    assert!(
+        log.iter()
+            .any(|l| l.line.contains("proxy switched to the new containers")),
+        "{log:?}"
+    );
+
+    // The server's proxy serves its own application and nothing else.
+    assert_eq!(status_of(http, "web.example.com").await, 200);
+    assert_eq!(status_of(http, "here.example.com").await, 404);
+    let local_routes = st.db.desired_routes(None).await.unwrap();
+    assert!(local_routes.iter().all(|r| r.domain != "web.example.com"));
+
+    // It receives only the certificates its own domains need.
+    for name in ["web.example.com", "here.example.com"] {
+        let c = ambideploy_security::pki::self_signed(vec![name.into()]).unwrap();
+        let input = ambideploy_api::tls::UploadInput {
+            certificate_pem: c.cert_pem,
+            private_key_pem: c.key_pem,
+        };
+        ambideploy_api::tls::upload(&st, &u, input).await.unwrap();
+    }
+    let tls = ambideploy_api::edge::poll_tls(&st, &server, 0, std::time::Duration::ZERO)
+        .await
+        .unwrap()
+        .unwrap();
+    let names: Vec<_> = tls.certificates.iter().flat_map(|c| &c.names).collect();
+    assert_eq!(names, ["web.example.com"]);
+    relay.abort();
 
     // A server with applications cannot be removed.
     assert!(agents::delete(&st, &u, &server).await.is_err());
@@ -260,6 +309,73 @@ async fn deploy_through_an_agent() {
         .unwrap();
     agents::delete(&st, &u, &server).await.unwrap();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The relay and a real Pingora proxy, as `agent run` and `agent proxy` do.
+async fn start_remote_proxy(agent_dir: std::path::PathBuf) -> (u16, tokio::task::JoinHandle<()>) {
+    use ambideploy_api::agent_proxy::{SOCKET, TOKEN};
+    // Short, so that the socket path fits.
+    let dir = std::env::temp_dir().join(format!("ap-{}", random_token(6)));
+    let relay = tokio::spawn({
+        let dir = dir.clone();
+        async move {
+            let _ = ambideploy_api::agent_proxy::serve(agent_dir, dir).await;
+        }
+    });
+    for _ in 0..100 {
+        if dir.join(SOCKET).exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let (http, https) = (free(), free());
+    let state = ambideploy_proxy::ProxyState::new(ambideploy_core::config::ProxyConfig {
+        http_listen: format!("127.0.0.1:{http}").parse().unwrap(),
+        https_listen: format!("127.0.0.1:{https}").parse().unwrap(),
+        threads: 1,
+        connection_rate: None,
+        ..Default::default()
+    });
+    let sync = ambideploy_proxy::sync::SyncConfig {
+        socket: dir.join(SOCKET),
+        token: std::fs::read_to_string(dir.join(TOKEN)).unwrap(),
+        cache_file: dir.join("routes.json"),
+        tls_cache_file: dir.join("tls.json"),
+    };
+    let proxy = ambideploy_proxy::build_server(state, Some(sync), None);
+    std::thread::spawn(move || proxy.run_forever());
+    (http, relay)
+}
+
+/// The proxy's status for `host`, waiting for it to listen and sync.
+async fn status_of(port: u16, host: &str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for _ in 0..100 {
+        if let Ok(mut s) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+            let req = format!("GET / HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n");
+            let mut out = Vec::new();
+            if s.write_all(req.as_bytes()).await.is_ok() {
+                let _ = s.read_to_end(&mut out).await;
+            }
+            let code = String::from_utf8_lossy(&out)
+                .split_whitespace()
+                .nth(1)
+                .and_then(|c| c.parse().ok());
+            match code {
+                Some(503) | None => {}
+                Some(c) => return c,
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    0
 }
 
 async fn root(st: &AppState) -> ambideploy_api::auth::AuthUser {

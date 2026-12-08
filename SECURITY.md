@@ -353,6 +353,8 @@ random and printed once to the terminal.
   only answer tasks queued for their own server.
 - `agent run --docker` lets the control plane start containers on that
   server. The agent enforces its own list of allowed operations.
+- A remote server receives only its own routes and the private keys of
+  certificates covering its domains. Its proxy runs as a separate user.
 - The listener caps connections (256), handshake time, request time and body
   size. It has no per-address rate limit: restrict the port with a firewall.
 

@@ -64,6 +64,12 @@ pub struct RenewRequest {
     pub csr_pem: String,
 }
 
+/// A remote proxy asking for configuration newer than `after`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SyncRequest {
+    pub after: u64,
+}
+
 /// What an agent reports about its server.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Heartbeat {
@@ -172,6 +178,7 @@ pub async fn delete(st: &AppState, u: &AuthUser, id: &str) -> Result<(), ApiErro
         return Err(ApiError::NotFound);
     }
     st.agents.forget(id);
+    st.edges.forget(id);
     audit(st, Some(&u.user.id), "server.delete", id).await;
     Ok(())
 }
@@ -267,6 +274,28 @@ async fn task_result(
     Ok(())
 }
 
+async fn proxy_routes(
+    State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
+    Json(r): Json<SyncRequest>,
+) -> Result<Json<Option<ambideploy_core::routing::RouteSnapshot>>, ApiError> {
+    let id = server_id(&st, &peer).await?;
+    Ok(Json(
+        crate::edge::poll_routes(&st, &id, r.after, POLL_WAIT).await?,
+    ))
+}
+
+async fn proxy_tls(
+    State(st): State<AppState>,
+    Extension(peer): Extension<Peer>,
+    Json(r): Json<SyncRequest>,
+) -> Result<Json<Option<ambideploy_core::tls::TlsSnapshot>>, ApiError> {
+    let id = server_id(&st, &peer).await?;
+    Ok(Json(
+        crate::edge::poll_tls(&st, &id, r.after, POLL_WAIT).await?,
+    ))
+}
+
 async fn tls_config(st: &AppState) -> Result<rustls::ServerConfig, ApiError> {
     ambideploy_acme::install_crypto_provider();
     let host = st
@@ -301,6 +330,8 @@ pub async fn serve(st: AppState, listener: TcpListener) -> Result<(), ApiError> 
         .route("/agent/v1/enroll", post(enroll))
         .route("/agent/v1/heartbeat", post(heartbeat))
         .route("/agent/v1/renew", post(renew))
+        .route("/agent/v1/routes", post(proxy_routes))
+        .route("/agent/v1/tls", post(proxy_tls))
         .route("/agent/v1/tasks", post(next_task))
         .route("/agent/v1/tasks/{id}", post(task_result))
         .layer(DefaultBodyLimit::max(16 * 1024))

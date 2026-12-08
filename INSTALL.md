@@ -276,7 +276,7 @@ See [docs/updating.md](docs/updating.md#uninstall).
 
 ## Remote agents
 
-A second server can run image applications for this one (no domains yet). See
+A second server can run image applications for this one, with its own proxy. See
 [docs/agents.md](docs/agents.md).
 
 ## Docker Compose installation

@@ -1021,20 +1021,21 @@ impl Db {
     }
 
     /// Derive the desired route set from domains and the running containers
-    /// of each application's current deployment.
-    pub async fn desired_routes(&self) -> Result<Vec<RouteConfig>> {
+    /// of each application's current deployment, for one server's proxy
+    /// (`None` is this server).
+    pub async fn desired_routes(&self, server: Option<&str>) -> Result<Vec<RouteConfig>> {
         let domains = self.list_domains(None).await?;
         let mut routes = Vec::with_capacity(domains.len());
         for d in domains {
             let Some(app) = self.get_application(&d.app_id).await? else {
                 continue;
             };
+            // A container address means something only on its own server.
+            if app.server_id.as_deref() != server {
+                continue;
+            }
             let mut upstreams = Vec::new();
-            // A remote container's address means nothing to this proxy and
-            // could collide with a local container's.
-            if app.server_id.is_none()
-                && let Some(dep) = &app.current_deployment_id
-            {
+            if let Some(dep) = &app.current_deployment_id {
                 for c in self.list_containers(dep).await? {
                     if c.state == "running"
                         && let (Some(h), Some(p)) = (c.upstream_host, c.upstream_port)
@@ -1755,7 +1756,7 @@ mod tests {
             .await;
         assert!(matches!(dup, Err(DbError::Conflict(_))));
 
-        let r = db.desired_routes().await.unwrap();
+        let r = db.desired_routes(None).await.unwrap();
         assert_eq!(r.len(), 1);
         assert!(r[0].upstreams.is_empty());
 
@@ -1777,7 +1778,7 @@ mod tests {
         db.set_current_deployment(&app.id, Some(&dep.id))
             .await
             .unwrap();
-        let r = db.desired_routes().await.unwrap();
+        let r = db.desired_routes(None).await.unwrap();
         assert_eq!(r[0].upstreams[0].host, "172.20.0.5");
 
         let s1 = db.store_route_snapshot(r.clone()).await.unwrap();
@@ -1786,7 +1787,7 @@ mod tests {
         assert_eq!(s2.version, 1, "unchanged routes do not bump version");
         db.set_containers_state(&dep.id, "draining").await.unwrap();
         let s3 = db
-            .store_route_snapshot(db.desired_routes().await.unwrap())
+            .store_route_snapshot(db.desired_routes(None).await.unwrap())
             .await
             .unwrap();
         assert_eq!(s3.version, 2);
