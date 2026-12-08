@@ -47,9 +47,9 @@ Optionally verify the signed release manifest first (requires
 [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)):
 
 ```bash
-curl -fsSLO "$U/release-manifest.json" -fsSLO "$U/release-manifest.sig" -fsSLO "$U/release-manifest.pem"
+curl -fsSLO "$U/release-manifest.json" -fsSLO "$U/release-manifest.sigstore.json"
 cosign verify-blob release-manifest.json \
-  --signature release-manifest.sig --certificate release-manifest.pem \
+  --bundle release-manifest.sigstore.json \
   --certificate-identity-regexp '^https://github.com/imrancse94/AmbiDeploy/.github/workflows/release.yml@refs/tags/v' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 grep "ambideploy-linux-$A.tar.gz" release-manifest.json    # compare with checksums.sha256
