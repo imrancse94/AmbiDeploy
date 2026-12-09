@@ -126,11 +126,253 @@ pub fn parse(text: &str) -> Result<Value, CoreError> {
     Ok(v)
 }
 
-/// Parse and validate. `from_repo` allows `build` and `env_file`, whose
-/// paths must stay inside the repository.
+/// Parse and validate without knowing the variables yet (when a pasted file
+/// is saved). Variables without a default are replaced by a placeholder; the
+/// file is checked again with the real values at deployment.
 pub fn validate_compose(text: &str, from_repo: bool) -> Result<ComposeSpec, CoreError> {
-    let doc = parse(text)?;
+    let mut doc = parse(text)?;
+    interpolate(&mut doc, &Vars::new(), Some("x"))?;
     validate_doc(doc, from_repo)
+}
+
+/// Variables for `${NAME}` substitution, as Docker Compose does it: the
+/// application's environment variables over the `.env` file next to the
+/// Compose file.
+pub type Vars = BTreeMap<String, String>;
+
+/// Substitute variables, then validate. Validation sees the final values, so
+/// a variable cannot smuggle in anything the checks would refuse.
+pub fn validate_with_vars(
+    mut doc: Value,
+    from_repo: bool,
+    vars: &Vars,
+) -> Result<ComposeSpec, CoreError> {
+    let unset = interpolate(&mut doc, vars, None)?;
+    validate_doc(doc, from_repo).map_err(|e| {
+        if unset.is_empty() {
+            e
+        } else {
+            bad(format!(
+                "{} (variables not set: {}; add them as environment variables of the application or to the .env file next to the Compose file)",
+                e.to_string().trim_start_matches("invalid source: "),
+                unset.join(", ")
+            ))
+        }
+    })
+}
+
+/// `KEY=VALUE` lines of a `.env` file. Comments, blank lines and `export `
+/// prefixes are skipped; matching outer quotes are removed.
+pub fn parse_dotenv(text: &str) -> Vars {
+    let mut out = Vars::new();
+    for line in text.lines().take(4096) {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        if !valid_var_name(k) {
+            continue;
+        }
+        let v = v.trim();
+        let v = if v.len() >= 2
+            && ((v.starts_with('"') && v.ends_with('"'))
+                || (v.starts_with('\'') && v.ends_with('\'')))
+        {
+            &v[1..v.len() - 1]
+        } else {
+            // Unquoted: an inline comment starts at " #".
+            v.split(" #").next().unwrap_or(v).trim_end()
+        };
+        out.insert(k.to_string(), v.to_string());
+    }
+    out
+}
+
+fn valid_var_name(k: &str) -> bool {
+    let b = k.as_bytes();
+    !b.is_empty()
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
+/// Substitute variables in every string value (not in keys). Unset
+/// variables become `placeholder` when given (early checks), otherwise an
+/// empty string, as in Docker Compose. Returns the unset names.
+fn interpolate(
+    doc: &mut Value,
+    vars: &Vars,
+    placeholder: Option<&str>,
+) -> Result<Vec<String>, CoreError> {
+    let mut unset = Vec::new();
+    walk_strings(doc, &mut |s| {
+        *s = interpolate_str(s, vars, placeholder, &mut unset, 0)?;
+        Ok(())
+    })?;
+    unset.sort();
+    unset.dedup();
+    Ok(unset)
+}
+
+fn walk_strings(
+    v: &mut Value,
+    f: &mut dyn FnMut(&mut String) -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
+    match v {
+        Value::String(s) => f(s),
+        Value::Array(a) => a.iter_mut().try_for_each(|x| walk_strings(x, f)),
+        Value::Object(m) => m.values_mut().try_for_each(|x| walk_strings(x, f)),
+        _ => Ok(()),
+    }
+}
+
+fn interpolate_str(
+    s: &str,
+    vars: &Vars,
+    placeholder: Option<&str>,
+    unset: &mut Vec<String>,
+    depth: u8,
+) -> Result<String, CoreError> {
+    if depth > 8 {
+        return Err(bad("Compose variables are nested too deeply"));
+    }
+    let lookup = |name: &str, unset: &mut Vec<String>| -> Option<String> {
+        match vars.get(name) {
+            Some(v) => Some(v.clone()),
+            None => {
+                unset.push(name.to_string());
+                None
+            }
+        }
+    };
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'$' {
+            let ch = s[i..].chars().next().expect("in bounds");
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        match b.get(i + 1) {
+            Some(b'$') => {
+                out.push('$');
+                i += 2;
+            }
+            Some(b'{') => {
+                // Find the matching brace (defaults may nest `${...}`).
+                let mut level = 0usize;
+                let mut end = None;
+                let mut j = i + 1;
+                while j < b.len() {
+                    match b[j] {
+                        b'{' => level += 1,
+                        b'}' => {
+                            level -= 1;
+                            if level == 0 {
+                                end = Some(j);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let end =
+                    end.ok_or_else(|| bad(format!("unclosed '${{' in Compose value '{s}'")))?;
+                let inner = &s[i + 2..end];
+                let name_len = inner
+                    .bytes()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                    .count();
+                let (name, rest) = inner.split_at(name_len);
+                if !valid_var_name(name) {
+                    return Err(bad(format!(
+                        "invalid variable '${{{inner}}}' in Compose file"
+                    )));
+                }
+                let value = vars.get(name).cloned();
+                let (op, arg) = if let Some(a) = rest.strip_prefix(":-") {
+                    (":-", a)
+                } else if let Some(a) = rest.strip_prefix(":?") {
+                    (":?", a)
+                } else if let Some(a) = rest.strip_prefix(":+") {
+                    (":+", a)
+                } else if let Some(a) = rest.strip_prefix('-') {
+                    ("-", a)
+                } else if let Some(a) = rest.strip_prefix('?') {
+                    ("?", a)
+                } else if let Some(a) = rest.strip_prefix('+') {
+                    ("+", a)
+                } else if rest.is_empty() {
+                    ("", "")
+                } else {
+                    return Err(bad(format!(
+                        "invalid variable '${{{inner}}}' in Compose file"
+                    )));
+                };
+                let empty = value.as_deref().is_none_or(str::is_empty);
+                let sub = |a: &str, unset: &mut Vec<String>| {
+                    interpolate_str(a, vars, placeholder, unset, depth + 1)
+                };
+                let r = match op {
+                    ":-" if empty => sub(arg, unset)?,
+                    "-" if value.is_none() => sub(arg, unset)?,
+                    ":+" if !empty => sub(arg, unset)?,
+                    "+" if value.is_some() => sub(arg, unset)?,
+                    ":+" | "+" => String::new(),
+                    ":?" | "?" if (op == ":?" && empty) || (op == "?" && value.is_none()) => {
+                        if placeholder.is_some() {
+                            placeholder.unwrap_or_default().to_string()
+                        } else {
+                            let msg = if arg.is_empty() { "required" } else { arg };
+                            return Err(bad(format!("variable {name} is not set: {msg}")));
+                        }
+                    }
+                    _ => match lookup(name, unset) {
+                        Some(v) => v,
+                        None => placeholder.unwrap_or_default().to_string(),
+                    },
+                };
+                out.push_str(&r);
+                i = end + 1;
+            }
+            Some(c) if c.is_ascii_alphabetic() || *c == b'_' => {
+                let start = i + 1;
+                let mut j = start;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                    j += 1;
+                }
+                let name = &s[start..j];
+                match lookup(name, unset) {
+                    Some(v) => out.push_str(&v),
+                    None => out.push_str(placeholder.unwrap_or_default()),
+                }
+                i = j;
+            }
+            _ => {
+                out.push('$');
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Escape `$` so `docker compose` does not substitute again: the rewritten
+/// file holds final values.
+fn escape_dollars(doc: &mut Value) {
+    let _ = walk_strings(doc, &mut |s| {
+        if s.contains('$') {
+            *s = s.replace('$', "$$");
+        }
+        Ok(())
+    });
 }
 
 pub fn validate_doc(doc: Value, from_repo: bool) -> Result<ComposeSpec, CoreError> {
@@ -578,6 +820,7 @@ pub fn rewrite(spec: &ComposeSpec, t: &ComposeTarget<'_>) -> Value {
             merge_env(s, t.env);
         }
     }
+    escape_dollars(&mut doc);
     doc
 }
 
@@ -690,6 +933,81 @@ volumes:
         );
         assert_eq!(web["security_opt"][0], "no-new-privileges:true");
         assert_eq!(out["volumes"]["pg"]["labels"][OWNER_LABEL], "true");
+    }
+
+    #[test]
+    fn variables_are_substituted_like_compose() {
+        let vars: Vars = [
+            ("IMAGE_NAME", "ghcr.io/acme/web"),
+            ("IMAGE_TAG", "1.4.2"),
+            ("EMPTY", ""),
+            ("PW", "a$b"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let mut unset = Vec::new();
+        let mut i = |s: &str| interpolate_str(s, &vars, None, &mut unset, 0).unwrap();
+        assert_eq!(i("${IMAGE_NAME}:${IMAGE_TAG}"), "ghcr.io/acme/web:1.4.2");
+        assert_eq!(i("$IMAGE_TAG-x"), "1.4.2-x");
+        assert_eq!(i("${MISSING:-def}"), "def");
+        assert_eq!(i("${EMPTY:-def}"), "def");
+        assert_eq!(i("${EMPTY-def}"), "");
+        assert_eq!(i("${MISSING-${IMAGE_TAG}}"), "1.4.2");
+        assert_eq!(i("${IMAGE_TAG:+set}"), "set");
+        assert_eq!(i("${MISSING:+set}"), "");
+        assert_eq!(i("echo $$HOME"), "echo $HOME");
+        assert_eq!(i("cost: 5$"), "cost: 5$");
+        assert_eq!(i("${MISSING}"), "");
+        assert_eq!(unset, vec!["MISSING".to_string()]);
+        assert!(interpolate_str("${X:?set X}", &vars, None, &mut unset, 0).is_err());
+        assert!(interpolate_str("${X", &vars, None, &mut unset, 0).is_err());
+        assert!(interpolate_str("${1X}", &vars, None, &mut unset, 0).is_err());
+
+        let y = "services:\n  web:\n    image: ${IMAGE_NAME}:${IMAGE_TAG}\n    environment:\n      PW: ${PW}\n      SHELL_VAR: $$HOME\n";
+        let spec = validate_with_vars(parse(y).unwrap(), false, &vars).unwrap();
+        assert_eq!(
+            spec.doc["services"]["web"]["image"],
+            "ghcr.io/acme/web:1.4.2"
+        );
+        let t = ComposeTarget {
+            project_name: "ambi-c-x",
+            network: "n",
+            app_id: "a",
+            project_id: "p",
+            env: &[],
+        };
+        // Final values are escaped so compose does not substitute again.
+        let out = rewrite(&spec, &t);
+        assert_eq!(out["services"]["web"]["environment"]["PW"], "a$$b");
+        assert_eq!(out["services"]["web"]["environment"]["SHELL_VAR"], "$$HOME");
+
+        // Unset variables are named in the error.
+        let e = validate_with_vars(parse(y).unwrap(), false, &Vars::new())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("IMAGE_NAME, IMAGE_TAG"), "{e}");
+        // Saving a pasted file before the variables exist is allowed.
+        assert!(validate_compose(y, false).is_ok());
+        // Variables cannot smuggle in what the checks refuse.
+        let evil: Vars = [("V".to_string(), "/:/host".to_string())]
+            .into_iter()
+            .collect();
+        let y = "services:\n  a:\n    image: x\n    volumes: ['${V}']\n";
+        assert!(validate_with_vars(parse(y).unwrap(), false, &evil).is_err());
+    }
+
+    #[test]
+    fn dotenv_files() {
+        let v = parse_dotenv(
+            "# c\nA=1\nexport B = two \nC=\"q v\"\nD='x' \nE=y # note\nbad line\n1X=no\n",
+        );
+        assert_eq!(v["A"], "1");
+        assert_eq!(v["B"], "two");
+        assert_eq!(v["C"], "q v");
+        assert_eq!(v["D"], "x");
+        assert_eq!(v["E"], "y");
+        assert!(!v.contains_key("1X"));
     }
 
     #[test]

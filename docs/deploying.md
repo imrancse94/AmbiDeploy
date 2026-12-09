@@ -132,6 +132,15 @@ AmbiDeploy treats Compose files as untrusted and accepts a safe subset:
 The application's environment variables are added to every service. A value
 set in the Compose file itself takes precedence.
 
+`${NAME}` variables in the Compose file are substituted as Docker Compose
+does: from the application's environment variables, then from the `.env`
+file next to the Compose file in the repository. `${NAME:-default}`,
+`${NAME-default}`, `${NAME:?message}`, `${NAME:+value}` and `$$` (a literal
+`$`) work. A variable without a value becomes empty, and if that makes the
+file invalid (for example `image: ${IMAGE_NAME}:${IMAGE_TAG}`), the
+deployment log names the missing variables. The checks above run on the
+substituted values.
+
 Redeploys run `docker compose up`, which recreates only the services whose
 configuration changed. A service such as a database keeps running and keeps
 its data across redeploys. **Compose deployments are not zero-downtime:**

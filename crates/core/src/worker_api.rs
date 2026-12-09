@@ -405,7 +405,8 @@ impl ComposeRequest {
                 crate::source::validate_repo_path(path)?;
             }
             ComposeSource::Inline { content } => {
-                crate::compose::validate_compose(content, false)?;
+                let vars: crate::compose::Vars = self.env.iter().cloned().collect();
+                crate::compose::validate_with_vars(crate::compose::parse(content)?, false, &vars)?;
             }
         }
         if self.env.len() > 512 {

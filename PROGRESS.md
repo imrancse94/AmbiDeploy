@@ -564,3 +564,12 @@ Username for 'https://github.com'"): the deployment log now says which Git
 credential is used (or none), and a failed clone ends with what to check
 (missing credential for a private repository, wrong URL or branch, token
 scope, deploy key). Tested against GitHub with a missing repository.
+
+Compose variables (2026-12-09, reported from a real deployment: "invalid
+image reference '${IMAGE_NAME}:${IMAGE_TAG}'"): `${NAME}` and its default,
+error and alternate forms are substituted from the application's variables
+over the repository's `.env` before validation, and the rewritten file
+escapes `$` so Compose does not substitute again. Unset variables are named
+in the error. Unit tests plus the worker's Docker Compose test (image and
+environment from variables, `$$`). The `.env` lookup in a cloned repository
+is not covered by an automated test.

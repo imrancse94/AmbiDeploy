@@ -574,7 +574,7 @@ async fn worker_deploys_compose_application() {
     let project_id = uuid_like();
     let app_id = format!("itest-compose-{}", std::process::id());
     let content = format!(
-        "services:\n  web:\n    image: {IMAGE}\n    environment:\n      WHOAMI_NAME: compose-web\n    depends_on: [api]\n    networks: [front, back]\n  api:\n    image: {IMAGE}\n    volumes:\n      - cache:/cache\n    networks:\n      back:\n        aliases: [api.internal]\nvolumes:\n  cache:\nnetworks:\n  front:\n  back:\n    driver: bridge\n"
+        "services:\n  web:\n    image: ${{WEB_IMAGE}}\n    environment:\n      WHOAMI_NAME: ${{UNSET_NAME:-compose-web}}\n      DOLLAR: price$$5\n    depends_on: [api]\n    networks: [front, back]\n  api:\n    image: {IMAGE}\n    volumes:\n      - cache:/cache\n    networks:\n      back:\n        aliases: [api.internal]\nvolumes:\n  cache:\nnetworks:\n  front:\n  back:\n    driver: bridge\n"
     );
     let mk = |content: String| ComposeRequest {
         project_id: project_id.clone(),
@@ -584,7 +584,10 @@ async fn worker_deploys_compose_application() {
         source: ComposeSource::Inline { content },
         service: "web".into(),
         internal_port: 80,
-        env: vec![("SHARED".into(), "from-app".into())],
+        env: vec![
+            ("SHARED".into(), "from-app".into()),
+            ("WEB_IMAGE".into(), IMAGE.into()),
+        ],
         registries: vec![],
     };
     let (logs, fin) = stream_compose(&sock, &token, &mk(content.clone())).await;
@@ -670,7 +673,10 @@ async fn worker_deploys_compose_application() {
         ])
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&env.stdout).contains("SHARED=from-app"));
+    let env = String::from_utf8_lossy(&env.stdout).to_string();
+    assert!(env.contains("SHARED=from-app"), "{env}");
+    // `${VAR}` came from the application's variables, `$$` stays a literal `$`.
+    assert!(env.contains("DOLLAR=price$5"), "{env}");
 
     // Redeploy with a change to `web` only: `api` keeps its container.
     let changed = content.replace("compose-web", "compose-web-2");

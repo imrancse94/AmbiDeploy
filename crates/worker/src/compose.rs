@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use ambideploy_core::compose::{ComposeTarget, compose_project_name, parse, rewrite, validate_doc};
+use ambideploy_core::compose::{
+    ComposeTarget, Vars, compose_project_name, parse, parse_dotenv, rewrite, validate_with_vars,
+};
 use ambideploy_core::config::UpstreamMode;
 use ambideploy_core::worker_api::{
     BuildEvent, ComposeRequest, ComposeSource, RunResponse, project_network,
@@ -63,7 +65,25 @@ async fn deploy_inner(
             (None, dir, content.clone(), false)
         }
     };
-    let spec = validate_doc(parse(&text).map_err(|e| e.to_string())?, from_repo)
+    // `${NAME}` values: the `.env` file next to the Compose file (inside the
+    // repository), overridden by the application's environment variables.
+    let mut vars = Vars::new();
+    if from_repo {
+        let rel = dir
+            .strip_prefix(scratch.src().canonicalize().map_err(|e| e.to_string())?)
+            .map(|p| p.join(".env"))
+            .unwrap_or_else(|_| std::path::PathBuf::from(".env"));
+        if let Ok(f) = resolve_inside(&scratch.src(), &rel.to_string_lossy())
+            && let Ok(meta) = std::fs::metadata(&f)
+            && meta.is_file()
+            && meta.len() <= 256 * 1024
+            && let Ok(t) = std::fs::read_to_string(&f)
+        {
+            vars = parse_dotenv(&t);
+        }
+    }
+    vars.extend(req.env.iter().cloned());
+    let spec = validate_with_vars(parse(&text).map_err(|e| e.to_string())?, from_repo, &vars)
         .map_err(|e| e.to_string())?;
     if !spec.services.contains(&req.service) {
         return Err(format!(
