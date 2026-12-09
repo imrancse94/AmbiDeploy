@@ -14,8 +14,8 @@ Both run the built-in Pingora proxy on ports 80/443 and bind the dashboard to
 |---|---|
 | OS | Ubuntu 22.04, Ubuntu 24.04 or Debian 12 (native install needs systemd) |
 | CPU | amd64 or arm64 |
-| Memory | 1 GiB minimum (checked by the installer); 2 GiB or more recommended |
-| Disk | 5 GiB free on `/` minimum (checked by the installer) |
+| Memory | 512 MB minimum (checked by the installer); 1 GiB or more to build on the server |
+| Disk | 3 GiB free on `/` minimum, 2 GiB with `--lite` (checked by the installer); 5 GiB or more recommended |
 | Ports | 80 and 443 free for the proxy; 8443 free for the dashboard; 8000 free on localhost |
 | Docker | Docker Engine with the Compose v2 and Buildx plugins. The installer can install them (`--install-docker`) |
 | Git | `git` and `openssh-client`, for Git and Compose applications (installed with `--install-docker`) |
@@ -129,6 +129,7 @@ that a new binary takes effect.
 | Option | Effect |
 |---|---|
 | `--install-docker` | Install Docker Engine, Compose and Buildx from Docker's official apt repository, and `git` and `openssh-client` from the distribution, if missing |
+| `--lite` | Small servers: install only Docker Engine (no Buildx, Compose, Git or recommended packages). Only image applications can be deployed. See [Small servers](#small-servers) |
 | `--port 8000` | Local dashboard port (bound to 127.0.0.1) |
 | `--remote-port 8443` | HTTPS dashboard port for other machines |
 | `--local-only` | No dashboard access from other machines |
@@ -138,6 +139,51 @@ that a new binary takes effect.
 | `--dry-run` | Print every action without changing anything |
 | `--non-interactive` | Never prompt |
 | `--base-dir /opt/ambideploy` | Installation directory |
+
+### Small servers
+
+Measured on 2026-12-09 on idle Ubuntu 24.04 arm64 VMs, with no application
+deployed (resident memory):
+
+| Process | Memory |
+|---|---|
+| `ambideploy-core` | 16–20 MB |
+| `ambideploy-worker` | 12.5 MB |
+| `ambideploy-proxy` | 11–13 MB |
+| `dockerd` + `containerd` | 115–135 MB |
+
+AmbiDeploy itself takes about 45 MB; Docker Engine takes most of the rest.
+On disk, AmbiDeploy takes 30 MB and the Docker packages about 230 MB with
+`--lite`, or about 355 MB with Buildx, Compose and the rootless extras.
+`--lite` saves disk, not memory: Docker uses the same memory either way.
+
+On a 512 MB to 1 GB server:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/imrancse94/AmbiDeploy/main/install.sh | sudo sh -s -- --lite
+```
+
+- Deploy prebuilt images (built in GitHub Actions and pushed to GHCR, see
+  [docs/deploying.md](docs/deploying.md)). Building on the server needs far
+  more memory than running the result. With `--lite`, Git, Dockerfile and
+  Compose applications fail to build.
+- Set memory limits on applications so one of them cannot exhaust the
+  server.
+- Add swap on servers with less than 1 GiB of RAM. The installer does not
+  create it:
+
+  ```bash
+  sudo fallocate -l 1G /swapfile && sudo chmod 600 /swapfile
+  sudo mkswap /swapfile && sudo swapon /swapfile
+  echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+  ```
+
+- Container logs are capped at 30 MB per container (3 files of 10 MB), and
+  only the images of the last five successful builds are kept.
+
+A 512 MB server has room for AmbiDeploy, Docker and one or two small
+applications. The installer has not been tried on a real 512 MB server; the
+figures above come from larger VMs.
 
 ### Lost password
 

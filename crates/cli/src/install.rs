@@ -14,6 +14,8 @@ use ambideploy_core::config::Config;
 
 pub struct InstallOptions {
     pub install_docker: bool,
+    /// Docker Engine only, no build tooling: for small servers.
+    pub lite: bool,
     pub port: u16,
     pub http_port: u16,
     pub https_port: u16,
@@ -165,9 +167,7 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
         })
         .map_err(|e| format!("cannot read memory information: {e}"))?;
     println!("     memory: {mem_mb} MiB");
-    if mem_mb < 900 {
-        return Err("at least 1 GiB of RAM is required".into());
-    }
+    check_memory(mem_mb, o.lite)?;
     let free_gb = sysinfo::Disks::new_with_refreshed_list()
         .ok()
         .and_then(|d| {
@@ -177,8 +177,8 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
         })
         .unwrap_or(0);
     println!("     free disk on /: {free_gb} GiB");
-    if free_gb < 5 && !o.dry_run {
-        return Err("at least 5 GiB of free disk space is required".into());
+    if !o.dry_run {
+        check_disk(free_gb, o.lite)?;
     }
 
     // 4-6. docker
@@ -191,8 +191,8 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
         if !o.install_docker {
             return Err("Docker Engine not found. Re-run with --install-docker to install it from Docker's official repository".into());
         }
-        install_docker(&p, &distro)?;
-    } else if (!compose || !buildx) && o.install_docker {
+        install_docker(&p, &distro, o.lite)?;
+    } else if (!compose || !buildx) && o.install_docker && !o.lite {
         // Docker from Docker's repository: add the missing plugins.
         p.run(
             "apt-get",
@@ -203,17 +203,24 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
                 "docker-compose-plugin",
             ],
         )?;
-    } else if !compose || !buildx {
-        println!(
-            "     warning: without the buildx and compose plugins, Dockerfile and Compose applications cannot be deployed (image applications work)"
-        );
     }
     let git = ok("git", &["--version"]);
     let ssh = ok("ssh", &["-V"]);
     println!("     git: {git}, ssh: {ssh}");
-    if (!git || !ssh) && o.install_docker {
+    if (!git || !ssh) && o.install_docker && !o.lite {
         p.run("apt-get", &["install", "-y", "git", "openssh-client"])?;
-    } else if !git || !ssh {
+    }
+    if o.lite {
+        println!(
+            "     lite: only Docker Engine is installed. Deploy prebuilt images (Docker Hub, GHCR); \
+             Git, Dockerfile and Compose applications need `ambideploy install --install-docker` without --lite"
+        );
+    } else if (!o.install_docker || o.dry_run) && (!compose || !buildx) {
+        println!(
+            "     warning: without the buildx and compose plugins, Dockerfile and Compose applications cannot be deployed (image applications work)"
+        );
+    }
+    if !o.lite && !o.install_docker && (!git || !ssh) {
         println!(
             "     warning: git and ssh are needed to deploy from Git repositories (apt-get install git openssh-client)"
         );
@@ -516,6 +523,44 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
 
 const FIRST_ADMIN: &str = "admin";
 
+/// Smallest supported server: a "512 MB" VPS reports about 450-490 MiB.
+const MIN_MEMORY_MB: u64 = 440;
+/// Below this, server-side builds are likely to run out of memory.
+const BUILD_MEMORY_MB: u64 = 900;
+
+fn check_memory(mem_mb: u64, lite: bool) -> Result<(), String> {
+    if mem_mb < MIN_MEMORY_MB {
+        return Err(format!(
+            "at least 512 MB of RAM is required (found {mem_mb} MiB)"
+        ));
+    }
+    if mem_mb < BUILD_MEMORY_MB && !lite {
+        println!(
+            "     note: under 1 GiB of RAM, building on this server may run out of memory. \
+             Deploy prebuilt images, consider --lite, and add swap"
+        );
+    }
+    Ok(())
+}
+
+/// Free disk on `/` in GiB. Docker Engine alone needs about 0.5 GiB; images
+/// and databases need the rest.
+fn check_disk(free_gb: u64, lite: bool) -> Result<(), String> {
+    let min = if lite { 2 } else { 3 };
+    if free_gb < min {
+        return Err(format!(
+            "at least {min} GiB of free disk space is required (found {free_gb} GiB)"
+        ));
+    }
+    if free_gb < 5 {
+        println!(
+            "     note: under 5 GiB free, keep images small and remove unused ones; \
+             builds and database backups need space too"
+        );
+    }
+    Ok(())
+}
+
 /// Create the owner account with a random password, if there is no account.
 fn create_first_admin(cfg: &Config) -> Result<Option<String>, String> {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -572,7 +617,7 @@ fn print_access(cfg: &Config, local_port: u16) {
     }
 }
 
-fn install_docker(p: &Plan, distro: &str) -> Result<(), String> {
+fn install_docker(p: &Plan, distro: &str, lite: bool) -> Result<(), String> {
     println!("     installing Docker Engine from download.docker.com ({distro})");
     let (id, codename) = {
         let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
@@ -610,8 +655,17 @@ fn install_docker(p: &Plan, distro: &str) -> Result<(), String> {
         0o644,
     )?;
     p.run("apt-get", &["update"])?;
-    p.run(
-        "apt-get",
+    let packages: &[&str] = if lite {
+        // No rootless extras, Buildx or Compose: image applications only.
+        &[
+            "install",
+            "-y",
+            "--no-install-recommends",
+            "docker-ce",
+            "docker-ce-cli",
+            "containerd.io",
+        ]
+    } else {
         &[
             "install",
             "-y",
@@ -620,8 +674,9 @@ fn install_docker(p: &Plan, distro: &str) -> Result<(), String> {
             "containerd.io",
             "docker-buildx-plugin",
             "docker-compose-plugin",
-        ],
-    )?;
+        ]
+    };
+    p.run("apt-get", packages)?;
     p.run("systemctl", &["enable", "--now", "docker"])?;
     Ok(())
 }
@@ -656,6 +711,18 @@ pub fn unit_proxy(bin: &str, cfg: &str, base: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_servers_pass_the_resource_checks() {
+        // A "512 MB" VPS reports less than 512 MiB.
+        assert!(check_memory(470, true).is_ok());
+        assert!(check_memory(470, false).is_ok());
+        assert!(check_memory(300, true).is_err());
+        assert!(check_disk(2, true).is_ok());
+        assert!(check_disk(2, false).is_err());
+        assert!(check_disk(3, false).is_ok());
+        assert!(check_disk(1, true).is_err());
+    }
 
     #[test]
     fn units_are_hardened_and_scoped() {

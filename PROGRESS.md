@@ -508,3 +508,13 @@ then again piped with `AMBIDEPLOY_VERSION`), and the dashboard answered at
 `https://<vm>.orb.local:8443`. Plain Docker containers have no systemd; the
 installer's error now points to a VM or the Compose installation. A Bengali
 setup guide is in [docs/setup-bn.md](docs/setup-bn.md).
+
+Small servers (2026-12-09): the installer now accepts 512 MB of RAM (440 MiB
+reported) and 3 GiB free disk, or 2 GiB with `--lite`, which installs only
+docker-ce, docker-ce-cli and containerd.io without recommended packages (no
+Buildx, Compose, Git or rootless extras). Measured on two idle Ubuntu 24.04
+arm64 VMs (release build, no applications): core 16–20 MB, worker 12.5 MB,
+proxy 11–13 MB; dockerd about 90 MB and containerd 26–44 MB in both modes.
+Docker packages take about 230 MB on disk with `--lite` and 355 MB without.
+`--lite` saves disk, not memory. Not tried on a real 512 MB server. Needs a
+release after v0.2.0: the published binary does not know `--lite`.

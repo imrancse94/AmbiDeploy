@@ -46,6 +46,10 @@ enum Cmd {
         /// Install Docker Engine from Docker's official apt repository if missing
         #[arg(long)]
         install_docker: bool,
+        /// Small servers: install only Docker Engine (no Buildx, Compose or
+        /// Git), without recommended packages. Image applications only
+        #[arg(long)]
+        lite: bool,
         /// Dashboard port (bound to 127.0.0.1)
         #[arg(long, default_value_t = 8000)]
         port: u16,
@@ -793,6 +797,7 @@ fn main() -> ExitCode {
         }
         Cmd::Install {
             install_docker,
+            lite,
             port,
             http_port,
             https_port,
@@ -805,6 +810,7 @@ fn main() -> ExitCode {
             base_dir,
         } => install::run(install::InstallOptions {
             install_docker,
+            lite,
             port,
             http_port,
             https_port,
