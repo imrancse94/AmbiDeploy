@@ -518,3 +518,11 @@ proxy 11–13 MB; dockerd about 90 MB and containerd 26–44 MB in both modes.
 Docker packages take about 230 MB on disk with `--lite` and 355 MB without.
 `--lite` saves disk, not memory. Not tried on a real 512 MB server. Needs a
 release after v0.2.0: the published binary does not know `--lite`.
+
+Release `v0.2.1` (2026-12-09): all release jobs passed and the nine assets are
+published. The arm64 tarball matches `checksums.sha256` and its binary
+contains `--lite` and the new memory check. A fresh-VM install of this release
+was not completed: OrbStack stopped creating machines during the test. The
+`--lite` install itself was tested earlier the same day with a local release
+build. The CI audit job had started failing because serde 1.0.229 was yanked;
+it was updated to 1.0.230.
