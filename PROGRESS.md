@@ -526,3 +526,11 @@ was not completed: OrbStack stopped creating machines during the test. The
 `--lite` install itself was tested earlier the same day with a local release
 build. The CI audit job had started failing because serde 1.0.229 was yanked;
 it was updated to 1.0.230.
+
+`install.sh` on servers with `/tmp` mounted `noexec` (2026-12-09, reported
+from a real VPS): the script stopped with "the release archive has no
+ambideploy binary", because `test -x` fails on a noexec mount. It now runs
+the binary from the first of `$TMP`, `/var/tmp`, `/root`, `/opt` where it
+executes, and removes that copy afterwards. Reproduced and fixed on an Ubuntu
+24.04 arm64 VM with a noexec tmpfs on `/tmp` (published v0.2.1 binary; then
+piped again with `--lite`, dashboard answering).

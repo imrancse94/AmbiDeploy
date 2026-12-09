@@ -64,12 +64,33 @@ main() {
     (cd "$tmp" && grep " $tarball\$" checksums.sha256 | sha256sum -c -) \
         || fail "checksum mismatch for $tarball; nothing was installed."
 
-    tar -xzf "$tmp/$tarball" -C "$tmp"
-    [ -x "$tmp/ambideploy" ] || fail "the release archive has no ambideploy binary."
+    tar -xzf "$tmp/$tarball" -C "$tmp" ./ambideploy \
+        || fail "the release archive has no ambideploy binary."
+
+    # Hardened servers mount /tmp (and sometimes /var/tmp) with noexec: run
+    # the binary from the first directory where it actually executes.
+    bin=
+    for dir in "$tmp" /var/tmp /root /opt; do
+        [ -d "$dir" ] || continue
+        if [ "$dir" = "$tmp" ]; then
+            run="$tmp"
+        else
+            run="$($sudo mktemp -d "$dir/ambideploy-install.XXXXXX" 2>/dev/null)" || continue
+            $sudo cp "$tmp/ambideploy" "$run/ambideploy"
+            extra="$run"
+            trap 'rm -rf "$tmp"; $sudo rm -rf "$extra"' EXIT INT TERM
+        fi
+        if $sudo "$run/ambideploy" version >/dev/null 2>&1; then
+            bin="$run/ambideploy"
+            break
+        fi
+        [ "$run" = "$tmp" ] || $sudo rm -rf "$run"
+    done
+    [ -n "$bin" ] || fail "cannot execute the downloaded binary in $tmp, /var/tmp, /root or /opt (mounted noexec?)."
 
     # stdin is this script when piped from curl: keep the installer and the
     # package managers it runs from reading it.
-    $sudo "$tmp/ambideploy" install --install-docker "$@" </dev/null
+    $sudo "$bin" install --install-docker "$@" </dev/null
 }
 
 # Defined first and called last, so a partial download never runs.
