@@ -71,6 +71,7 @@ const SERVICE_KEYS: &[&str] = &[
     "platform",
     "pull_policy",
     "profiles",
+    "networks",
 ];
 
 /// Keys refused with a specific reason.
@@ -85,8 +86,8 @@ fn forbidden_reason(key: &str) -> Option<&'static str> {
         "network_mode" | "pid" | "ipc" | "uts" | "userns_mode" | "cgroup" | "cgroup_parent" => {
             "shares a host namespace"
         }
-        "networks" | "links" | "external_links" => {
-            "AmbiDeploy connects every service to the project network itself"
+        "links" | "external_links" => {
+            "AmbiDeploy connects every service to the project network itself; services reach each other by service name"
         }
         "container_name" => "fixed container names collide between deployments",
         "volumes_from" => "shares volumes with other containers",
@@ -101,7 +102,7 @@ fn forbidden_reason(key: &str) -> Option<&'static str> {
     })
 }
 
-const TOP_KEYS: &[&str] = &["services", "volumes", "name", "version"];
+const TOP_KEYS: &[&str] = &["services", "volumes", "networks", "name", "version"];
 
 /// The validated shape of a Compose file.
 #[derive(Debug, Clone)]
@@ -139,7 +140,6 @@ pub fn validate_doc(doc: Value, from_repo: bool) -> Result<ComposeSpec, CoreErro
     for k in top.keys() {
         if !TOP_KEYS.contains(&k.as_str()) && !k.starts_with("x-") {
             let why = match k.as_str() {
-                "networks" => "AmbiDeploy connects every service to the project network itself",
                 "secrets" | "configs" => {
                     "file-based secrets and configs read host files; use environment variables"
                 }
@@ -184,6 +184,7 @@ pub fn validate_doc(doc: Value, from_repo: bool) -> Result<ComposeSpec, CoreErro
             }
         }
     }
+    let networks = validate_networks(top.get("networks"))?;
     let mut builds = false;
     let mut names = Vec::new();
     for (name, svc) in services {
@@ -236,6 +237,9 @@ pub fn validate_doc(doc: Value, from_repo: bool) -> Result<ComposeSpec, CoreErro
                 crate::source::validate_repo_path(p.trim_start_matches("./"))?;
             }
         }
+        if let Some(n) = svc.get("networks") {
+            service_aliases(name, n, &networks)?;
+        }
         if let Some(v) = svc.get("volumes") {
             let list = v
                 .as_array()
@@ -266,6 +270,130 @@ pub fn validate_doc(doc: Value, from_repo: bool) -> Result<ComposeSpec, CoreErro
         services: names,
         builds,
     })
+}
+
+/// Top-level networks. Every service ends up on the one private project
+/// network, so only plain local networks are accepted; they are dropped by
+/// the rewrite. Anything that could join or create a network outside the
+/// application is refused. Returns the declared names.
+fn validate_networks(n: Option<&Value>) -> Result<Vec<String>, CoreError> {
+    let Some(n) = n else {
+        return Ok(Vec::new());
+    };
+    let n = n
+        .as_object()
+        .ok_or_else(|| bad("top-level 'networks' must be a mapping"))?;
+    for (name, def) in n {
+        validate_service_name(name)
+            .map_err(|_| bad(format!("network name '{name}' is invalid")))?;
+        let Some(d) = def.as_object() else {
+            if def.is_null() {
+                continue;
+            }
+            return Err(bad(format!("network '{name}' must be a mapping")));
+        };
+        for (k, v) in d {
+            match k.as_str() {
+                "labels" | "internal" => {}
+                "driver" if v.as_str() == Some("bridge") => {}
+                "driver" => {
+                    return Err(bad(format!(
+                        "network '{name}': only the 'bridge' driver is supported"
+                    )));
+                }
+                "external" | "name" => {
+                    return Err(bad(format!(
+                        "network '{name}': '{k}' would join a network outside this application"
+                    )));
+                }
+                _ => {
+                    return Err(bad(format!(
+                        "network '{name}': '{k}' is not supported (AmbiDeploy creates the project network)"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(n.keys().cloned().collect())
+}
+
+/// A service's `networks`: a list or mapping of declared networks. Returns
+/// the aliases it asks for, which the rewrite keeps on the project network.
+fn service_aliases(
+    service: &str,
+    n: &Value,
+    declared: &[String],
+) -> Result<Vec<String>, CoreError> {
+    let check = |net: &str| {
+        if net == "default" || declared.iter().any(|d| d == net) {
+            Ok(())
+        } else {
+            Err(bad(format!(
+                "service '{service}': network '{net}' is not declared under top-level 'networks'"
+            )))
+        }
+    };
+    let mut aliases = Vec::new();
+    match n {
+        Value::Array(list) => {
+            for net in list {
+                check(net.as_str().ok_or_else(|| {
+                    bad(format!(
+                        "service '{service}': network names must be strings"
+                    ))
+                })?)?;
+            }
+        }
+        Value::Object(map) => {
+            for (net, opts) in map {
+                check(net)?;
+                let Some(o) = opts.as_object() else {
+                    if opts.is_null() {
+                        continue;
+                    }
+                    return Err(bad(format!(
+                        "service '{service}': network '{net}' options must be a mapping"
+                    )));
+                };
+                for (k, v) in o {
+                    if k != "aliases" {
+                        return Err(bad(format!(
+                            "service '{service}': network option '{k}' is not supported (only 'aliases')"
+                        )));
+                    }
+                    let list = v.as_array().ok_or_else(|| {
+                        bad(format!("service '{service}': aliases must be a list"))
+                    })?;
+                    for a in list {
+                        let a = a.as_str().unwrap_or("");
+                        if !valid_alias(a) {
+                            return Err(bad(format!(
+                                "service '{service}': alias '{a}' must be a host name"
+                            )));
+                        }
+                        if !aliases.iter().any(|x| x == a) {
+                            aliases.push(a.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            return Err(bad(format!(
+                "service '{service}': networks must be a list or a mapping"
+            )));
+        }
+    }
+    Ok(aliases)
+}
+
+fn valid_alias(a: &str) -> bool {
+    !a.is_empty()
+        && a.len() <= 253
+        && a.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+        && a.as_bytes()[0].is_ascii_alphanumeric()
 }
 
 fn validate_build(name: &str, b: &Value) -> Result<(), CoreError> {
@@ -395,6 +523,10 @@ pub fn rewrite(spec: &ComposeSpec, t: &ComposeTarget<'_>) -> Value {
     let mut doc = spec.doc.clone();
     let top = doc.as_object_mut().expect("validated mapping");
     top.remove("version");
+    let declared_networks: Vec<String> = top
+        .remove("networks")
+        .and_then(|n| n.as_object().map(|m| m.keys().cloned().collect()))
+        .unwrap_or_default();
     top.retain(|k, _| !k.starts_with("x-"));
     top.insert("name".into(), json!(t.project_name));
     top.insert(
@@ -414,9 +546,19 @@ pub fn rewrite(spec: &ComposeSpec, t: &ComposeTarget<'_>) -> Value {
         }
     }
     if let Some(Value::Object(services)) = top.get_mut("services") {
-        for (_, svc) in services.iter_mut() {
+        for (name, svc) in services.iter_mut() {
             let s = svc.as_object_mut().expect("validated mapping");
             s.retain(|k, _| !k.starts_with("x-"));
+            // Every service joins only the project network, keeping its aliases.
+            if let Some(n) = s.remove("networks") {
+                let aliases = service_aliases(name, &n, &declared_networks).unwrap_or_default();
+                if !aliases.is_empty() {
+                    s.insert(
+                        "networks".into(),
+                        json!({ "default": { "aliases": aliases } }),
+                    );
+                }
+            }
             merge_labels(s, &labels);
             if let Some(Value::Object(b)) = s.get_mut("build") {
                 merge_labels(b, &labels);
@@ -551,6 +693,47 @@ volumes:
     }
 
     #[test]
+    fn plain_networks_collapse_into_the_project_network() {
+        let y = r#"
+services:
+  web:
+    image: nginx:1.27
+    networks: [frontend, backend]
+  api:
+    image: nginx:1.27
+    networks:
+      backend:
+        aliases: [api.internal]
+  db:
+    image: postgres:16
+    networks:
+      backend:
+networks:
+  frontend:
+  backend:
+    driver: bridge
+"#;
+        let spec = validate_compose(y, false).unwrap();
+        let t = ComposeTarget {
+            project_name: "ambi-c-x",
+            network: "ambideploy-p-1",
+            app_id: "a",
+            project_id: "p",
+            env: &[],
+        };
+        let out = rewrite(&spec, &t);
+        let nets = out["networks"].as_object().unwrap();
+        assert_eq!(nets.len(), 1, "{nets:?}");
+        assert_eq!(out["networks"]["default"]["name"], "ambideploy-p-1");
+        assert!(out["services"]["web"].get("networks").is_none());
+        assert!(out["services"]["db"].get("networks").is_none());
+        assert_eq!(
+            out["services"]["api"]["networks"]["default"]["aliases"],
+            json!(["api.internal"])
+        );
+    }
+
+    #[test]
     fn refuses_host_access() {
         let cases = [
             (
@@ -600,7 +783,31 @@ volumes:
             ("services:\n  a:\n    build: .\n", "Git repository"),
             (
                 "services:\n  a:\n    image: x\nnetworks:\n  n: {external: true}\n",
-                "networks",
+                "outside this application",
+            ),
+            (
+                "services:\n  a:\n    image: x\nnetworks:\n  n: {name: host}\n",
+                "outside this application",
+            ),
+            (
+                "services:\n  a:\n    image: x\nnetworks:\n  n: {driver: macvlan}\n",
+                "bridge",
+            ),
+            (
+                "services:\n  a:\n    image: x\nnetworks:\n  n: {ipam: {config: [{subnet: 10.0.0.0/24}]}}\n",
+                "ipam",
+            ),
+            (
+                "services:\n  a:\n    image: x\n    networks: [other]\n",
+                "not declared",
+            ),
+            (
+                "services:\n  a:\n    image: x\n    networks:\n      n: {ipv4_address: 10.0.0.5}\nnetworks:\n  n:\n",
+                "only 'aliases'",
+            ),
+            (
+                "services:\n  a:\n    image: x\n    links: [b]\n",
+                "service name",
             ),
             (
                 "services:\n  a:\n    image: x\nvolumes:\n  v: {external: true}\n",

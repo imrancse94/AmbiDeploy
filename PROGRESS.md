@@ -534,3 +534,11 @@ the binary from the first of `$TMP`, `/var/tmp`, `/root`, `/opt` where it
 executes, and removes that copy afterwards. Reproduced and fixed on an Ubuntu
 24.04 arm64 VM with a noexec tmpfs on `/tmp` (published v0.2.1 binary; then
 piped again with `--lite`, dashboard answering).
+
+Compose `networks` (2026-12-09, reported from a real deployment): files with
+top-level `networks` were refused. Plain local bridge networks and service
+network lists are now accepted and collapse into the project network;
+`aliases` are kept on it. `external`, `name`, other drivers, `ipam`, fixed
+addresses and `links` are still refused. Unit tests plus the worker's Docker
+Compose test (now with two networks and an alias, checked with
+`docker inspect`). Needs a release after v0.2.1.

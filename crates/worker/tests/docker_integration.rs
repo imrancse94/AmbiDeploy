@@ -560,7 +560,7 @@ async fn worker_deploys_compose_application() {
     let project_id = uuid_like();
     let app_id = format!("itest-compose-{}", std::process::id());
     let content = format!(
-        "services:\n  web:\n    image: {IMAGE}\n    environment:\n      WHOAMI_NAME: compose-web\n    depends_on: [api]\n  api:\n    image: {IMAGE}\n    volumes:\n      - cache:/cache\nvolumes:\n  cache:\n"
+        "services:\n  web:\n    image: {IMAGE}\n    environment:\n      WHOAMI_NAME: compose-web\n    depends_on: [api]\n    networks: [front, back]\n  api:\n    image: {IMAGE}\n    volumes:\n      - cache:/cache\n    networks:\n      back:\n        aliases: [api.internal]\nvolumes:\n  cache:\nnetworks:\n  front:\n  back:\n    driver: bridge\n"
     );
     let mk = |content: String| ComposeRequest {
         project_id: project_id.clone(),
@@ -632,6 +632,21 @@ async fn worker_deploys_compose_application() {
     )
     .trim()
     .to_string();
+    // Declared networks collapse into the project network; aliases stay.
+    let nets = std::process::Command::new("docker")
+        .args([
+            "inspect",
+            "-f",
+            "{{json .NetworkSettings.Networks}}",
+            &api_before,
+        ])
+        .output()
+        .unwrap();
+    let nets: serde_json::Value = serde_json::from_slice(&nets.stdout).unwrap();
+    let nets = nets.as_object().unwrap();
+    assert_eq!(nets.len(), 1, "only the project network: {nets:?}");
+    let aliases = nets[&project_network(&project_id)]["Aliases"].to_string();
+    assert!(aliases.contains("api.internal"), "{aliases}");
     let env = std::process::Command::new("docker")
         .args([
             "inspect",

@@ -115,12 +115,18 @@ AmbiDeploy treats Compose files as untrusted and accepts a safe subset:
   `environment`, `env_file` (inside the repository), `expose`, named
   `volumes`, `depends_on`, `healthcheck`, `restart`, `labels`, resource
   limits and similar per-service settings.
+- **Networks:** plain `networks` (local `bridge` networks, and a service's
+  list of them) are accepted, but every service joins one private project
+  network instead. Services on different networks in your file can then
+  reach each other. Network `aliases` are kept, so `api.internal` still
+  resolves. Network `external`, `name`, other drivers, `ipam` and fixed IP
+  addresses are refused.
 - **Refused, with an explanation:**
   - `ports`: publishes on the host. Use a domain instead.
   - Bind mounts and host paths: use named volumes.
   - `privileged`, `cap_add`, `devices`, host namespaces (`network_mode`,
     `pid`, `ipc`).
-  - `container_name`, custom `networks`, and external or named volumes.
+  - `container_name`, `links` (use the service name), and external or named volumes.
   - File-based `secrets` and `configs`: use environment variables.
 
 The application's environment variables are added to every service. A value
