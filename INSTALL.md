@@ -36,13 +36,13 @@ all installation logic is in the Rust binary. Options:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/imrancse94/AmbiDeploy/main/install.sh | sudo sh -s -- --domain deploy.example.com
-curl -fsSL https://raw.githubusercontent.com/imrancse94/AmbiDeploy/main/install.sh | sudo AMBIDEPLOY_VERSION=v0.2.2 sh
+curl -fsSL https://raw.githubusercontent.com/imrancse94/AmbiDeploy/main/install.sh | sudo AMBIDEPLOY_VERSION=v0.2.3 sh
 ```
 
 Without the script:
 
 ```bash
-cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.2.2; curl -fsSLO $U/ambideploy-linux-$A.tar.gz -fsSLO $U/checksums.sha256 && sha256sum --ignore-missing -c checksums.sha256 && tar xzf ambideploy-linux-$A.tar.gz && sudo ./ambideploy install --install-docker
+cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.2.3; curl -fsSLO $U/ambideploy-linux-$A.tar.gz -fsSLO $U/checksums.sha256 && sha256sum --ignore-missing -c checksums.sha256 && tar xzf ambideploy-linux-$A.tar.gz && sudo ./ambideploy install --install-docker
 ```
 
 Step by step, the same thing:
@@ -50,7 +50,7 @@ Step by step, the same thing:
 ```bash
 cd "$(mktemp -d)"
 A=$(dpkg --print-architecture)          # amd64 or arm64
-U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.2.2
+U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.2.3
 curl -fsSLO "$U/ambideploy-linux-$A.tar.gz"
 curl -fsSLO "$U/checksums.sha256"
 sha256sum --ignore-missing -c checksums.sha256
@@ -350,7 +350,7 @@ Requires Docker Engine with Compose v2.23 or newer on a Linux host.
 
 ```bash
 mkdir ambideploy && cd ambideploy
-curl -fsSLO https://raw.githubusercontent.com/imrancse94/AmbiDeploy/v0.2.2/compose.yml
+curl -fsSLO https://raw.githubusercontent.com/imrancse94/AmbiDeploy/v0.2.3/compose.yml
 docker compose up -d
 docker compose exec core ambideploy setup-token
 ```
@@ -369,7 +369,7 @@ private project network. It does this when the network is created, at startup,
 and whenever the proxy container restarts. Applications are never published on
 host ports.
 
-Pin the image with `AMBIDEPLOY_IMAGE=ghcr.io/imrancse94/ambideploy:v0.2.2` (the
+Pin the image with `AMBIDEPLOY_IMAGE=ghcr.io/imrancse94/ambideploy:v0.2.3` (the
 default in `compose.yml`) or with a digest. No mutable `latest` tag is published.
 Other variables: `AMBIDEPLOY_HTTP_PORT`, `AMBIDEPLOY_HTTPS_PORT`.
 
