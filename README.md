@@ -35,6 +35,16 @@ Rust, with its own reverse proxy built on [Cloudflare Pingora](https://github.co
 On Ubuntu 22.04/24.04 or Debian 12 (amd64 or arm64), as a user with sudo:
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/imrancse94/AmbiDeploy/main/install.sh | sudo sh
+```
+
+The script ([install.sh](install.sh)) only downloads the latest release
+binary, checks it against the release checksums and runs
+`ambideploy install --install-docker`. Installer options go after
+`sh -s --` (`... | sudo sh -s -- --domain deploy.example.com`), and
+`AMBIDEPLOY_VERSION=v0.2.0` pins a release. To skip the script:
+
+```bash
 cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.2.0; curl -fsSLO $U/ambideploy-linux-$A.tar.gz -fsSLO $U/checksums.sha256 && sha256sum --ignore-missing -c checksums.sha256 && tar xzf ambideploy-linux-$A.tar.gz && sudo ./ambideploy install --install-docker
 ```
 

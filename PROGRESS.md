@@ -288,7 +288,7 @@ Last updated: 2026-12-08 (multi-server, one-command install), version 0.2.0.
 
 **Other features**
 - Multi-server: remote proxy metrics, non-image sources, remote logs, SSH provisioning.
-- `update` against a real GitHub release; socket-handover proxy upgrade;
+- `update` on AMD64 and with applications running; socket-handover proxy upgrade;
   Docker Compose update automation.
 - Teams (permissions are per project and per user).
 - Response schemas in the OpenAPI document; a terminal screen in the
@@ -498,3 +498,13 @@ again all succeeded with the three services active. This is the first update
 test against published releases. AMD64 and updating an installation with
 applications running were not tested.
 
+
+`install.sh` bootstrap (2026-12-09): `curl -fsSL .../main/install.sh | sudo sh`
+downloads the latest release tarball, checks it against `checksums.sha256` and
+runs `ambideploy install --install-docker` (stdin from `/dev/null`, since the
+script itself arrives on stdin). It holds no installation logic. Verified on a
+fresh arm64 Ubuntu 24.04 VM against the published `v0.2.0` (as a sudo user,
+then again piped with `AMBIDEPLOY_VERSION`), and the dashboard answered at
+`https://<vm>.orb.local:8443`. Plain Docker containers have no systemd; the
+installer's error now points to a VM or the Compose installation. A Bengali
+setup guide is in [docs/setup-bn.md](docs/setup-bn.md).

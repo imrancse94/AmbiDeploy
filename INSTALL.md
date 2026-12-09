@@ -27,6 +27,21 @@ No Rust toolchain or compiler is needed on the server.
 ### One command
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/imrancse94/AmbiDeploy/main/install.sh | sudo sh
+```
+
+[install.sh](install.sh) downloads the latest release binary, checks it
+against the release checksums and runs `ambideploy install --install-docker`;
+all installation logic is in the Rust binary. Options:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/imrancse94/AmbiDeploy/main/install.sh | sudo sh -s -- --domain deploy.example.com
+curl -fsSL https://raw.githubusercontent.com/imrancse94/AmbiDeploy/main/install.sh | sudo AMBIDEPLOY_VERSION=v0.2.0 sh
+```
+
+Without the script:
+
+```bash
 cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.2.0; curl -fsSLO $U/ambideploy-linux-$A.tar.gz -fsSLO $U/checksums.sha256 && sha256sum --ignore-missing -c checksums.sha256 && tar xzf ambideploy-linux-$A.tar.gz && sudo ./ambideploy install --install-docker
 ```
 

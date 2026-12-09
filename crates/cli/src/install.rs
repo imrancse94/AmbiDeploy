@@ -148,7 +148,12 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
         return Err("run the installer as root (sudo ambideploy install)".into());
     }
     if !Path::new("/run/systemd/system").exists() && !o.dry_run {
-        return Err("systemd is required for the native installation".into());
+        return Err(
+            "systemd is required for the native installation. Plain Docker \
+                    containers do not run systemd: use a VM or VPS, or the Docker Compose \
+                    installation (INSTALL.md)"
+                .into(),
+        );
     }
 
     // 3. resources
