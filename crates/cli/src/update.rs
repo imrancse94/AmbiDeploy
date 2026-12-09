@@ -878,6 +878,19 @@ pub fn update(cfg: &Config, o: UpdateOptions) -> Result<(), String> {
         Ok(()) => {
             let _ = std::fs::remove_dir_all(&stage);
             let _ = std::fs::remove_file(&kept_prev);
+            // The new binary knows its own units (dashboard updates).
+            let cfgp = cfg.base_dir.join("config/ambideploy.toml");
+            if let Err(e) = run(
+                &bin.display().to_string(),
+                &[
+                    "update",
+                    "--refresh-units",
+                    "--config",
+                    &cfgp.display().to_string(),
+                ],
+            ) {
+                println!("  warning: could not refresh the update units: {e}");
+            }
             println!("\nUpdated to {tag}.");
             println!("  Pre-update backup: {}", backup.display());
             println!("  To go back: sudo ambideploy rollback");
@@ -910,6 +923,100 @@ pub fn update(cfg: &Config, o: UpdateOptions) -> Result<(), String> {
             }
         }
     }
+}
+
+// ------------------------------------------------- dashboard-requested update
+
+/// Read and delete the request core wrote. The file lives in core's data
+/// directory, so it is opened without following symlinks, must be a small
+/// regular file, and its contents are never echoed back.
+fn take_request(path: &Path) -> Result<String, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let read = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| format!("cannot open the update request: {e}"))?;
+        let meta = f.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("the update request is not a regular file".to_string());
+        }
+        let mut buf = Vec::new();
+        Read::by_ref(&mut f)
+            .take(ambideploy_core::selfupdate::MAX_REQUEST as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if buf.len() > ambideploy_core::selfupdate::MAX_REQUEST {
+            return Err("the update request is too long".to_string());
+        }
+        let text = String::from_utf8(buf).map_err(|_| "the update request is not text")?;
+        ambideploy_core::selfupdate::parse_version(&text)
+            .map(ambideploy_core::selfupdate::tag)
+            .ok_or_else(|| "the update request does not name a release version".to_string())
+    })();
+    // Always consume the request, so the path unit does not trigger again.
+    let _ = std::fs::remove_file(path);
+    read
+}
+
+fn write_status(cfg: &Config, st: &ambideploy_core::selfupdate::UpdateStatus) {
+    let path = ambideploy_core::selfupdate::status_path(cfg);
+    let res = (|| {
+        let dir = path.parent().ok_or("no status directory")?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        set_mode(dir, 0o755)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(st).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        set_mode(&tmp, 0o644)?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    })();
+    if let Err(e) = res {
+        eprintln!("cannot write the update status: {e}");
+    }
+}
+
+/// `ambideploy update --from-request`, run as root by
+/// `ambideploy-update.service` when core asks for an update.
+pub fn update_from_request(cfg: &Config) -> Result<(), String> {
+    use ambideploy_core::selfupdate::{UpdateStatus, request_path};
+    require_root()?;
+    let current = ambideploy_core::VERSION.to_string();
+    let status = |state: &str, to: &str, message: String| UpdateStatus {
+        state: state.into(),
+        from: current.clone(),
+        to: to.into(),
+        message,
+        at: ambideploy_database::now(),
+    };
+    let tag = match take_request(&request_path(cfg)) {
+        Ok(t) => t,
+        Err(e) => {
+            write_status(cfg, &status("failed", "", e.clone()));
+            return Err(e);
+        }
+    };
+    println!("Update to {tag} requested from the dashboard");
+    write_status(cfg, &status("running", &tag, String::new()));
+    let res = update(
+        cfg,
+        UpdateOptions {
+            version: Some(tag.clone()),
+            from: None,
+            dry_run: false,
+            yes: true,
+            force: false,
+        },
+    );
+    match &res {
+        Ok(()) => write_status(
+            cfg,
+            &status("succeeded", &tag, format!("Updated to {tag}.")),
+        ),
+        Err(e) => write_status(cfg, &status("failed", &tag, e.clone())),
+    }
+    res
 }
 
 /// Put `prev` back in place of `bin`, restore `backup` with that binary,
@@ -1104,6 +1211,15 @@ pub fn uninstall(cfg: &Config, o: UninstallOptions) -> Result<(), String> {
         o.yes,
     )?;
 
+    for u in [
+        ambideploy_core::selfupdate::PATH_UNIT,
+        ambideploy_core::selfupdate::SERVICE_UNIT,
+    ] {
+        if unit_installed(u) {
+            let _ = run("systemctl", &["disable", "--now", u]);
+            let _ = std::fs::remove_file(Path::new(SYSTEMD_DIR).join(u));
+        }
+    }
     for u in installed_units().into_iter().rev() {
         let _ = run("systemctl", &["disable", "--now", u]);
         let _ = std::fs::remove_file(Path::new(SYSTEMD_DIR).join(u));
@@ -1172,6 +1288,35 @@ pub fn uninstall(cfg: &Config, o: UninstallOptions) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_requests_are_consumed_and_validated() {
+        let dir = std::env::temp_dir().join(format!("ambi-req-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let req = dir.join("request");
+
+        std::fs::write(&req, "v0.2.2\n").unwrap();
+        assert_eq!(take_request(&req).unwrap(), "v0.2.2");
+        assert!(!req.exists(), "request is consumed");
+
+        std::fs::write(&req, "latest; rm -rf /").unwrap();
+        assert!(take_request(&req).is_err());
+        assert!(!req.exists());
+
+        std::fs::write(&req, "v".repeat(500)).unwrap();
+        assert!(take_request(&req).is_err());
+
+        // A symlink planted by core is never followed.
+        let secret = dir.join("secret");
+        std::fs::write(&secret, "v9.9.9").unwrap();
+        std::os::unix::fs::symlink(&secret, &req).unwrap();
+        let e = take_request(&req).unwrap_err();
+        assert!(!e.contains("9.9.9"), "{e}");
+        assert!(!req.exists() && secret.exists());
+
+        assert!(take_request(&req).is_err(), "missing request");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn v(s: &str) -> Version {
         Version::parse(s).unwrap()

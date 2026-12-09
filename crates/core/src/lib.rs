@@ -9,6 +9,7 @@ pub mod error;
 pub mod ipnet;
 pub mod model;
 pub mod routing;
+pub mod selfupdate;
 pub mod source;
 pub mod tls;
 pub mod worker_api;

@@ -432,6 +432,9 @@ pub fn run(o: InstallOptions) -> Result<(), String> {
     )?;
     p.run("chmod", &["0700", &wd])?;
 
+    // Updates requested from the dashboard (see core::selfupdate).
+    install_update_units(&p, &cfg, &bin, &cfgp)?;
+
     // 15-18. database + services
     p.step("Initializing database and starting services");
     p.run("systemctl", &["daemon-reload"])?;
@@ -694,6 +697,66 @@ pub fn unit_worker(bin: &str, cfg: &str, base: &str) -> String {
     )
 }
 
+/// Watches for update requests written by core.
+pub fn unit_update_path(request: &str) -> String {
+    format!(
+        "[Unit]\nDescription=AmbiDeploy update requests from the dashboard\n\n[Path]\nPathExists={request}\nUnit={}\n\n[Install]\nWantedBy=multi-user.target\n",
+        ambideploy_core::selfupdate::SERVICE_UNIT
+    )
+}
+
+/// Runs the signed update as root. Not hardened: it replaces the binary and
+/// restarts the other units, exactly like `sudo ambideploy update`.
+pub fn unit_update_service(bin: &str, cfg: &str) -> String {
+    format!(
+        "[Unit]\nDescription=AmbiDeploy update requested from the dashboard\n\n[Service]\nType=oneshot\nExecStart={bin} update --from-request --config {cfg}\nTimeoutStartSec=1800\n"
+    )
+}
+
+fn install_update_units(p: &Plan, cfg: &Config, bin: &str, cfgp: &str) -> Result<(), String> {
+    use ambideploy_core::selfupdate::{PATH_UNIT, SERVICE_UNIT, request_path};
+    let req = request_path(cfg);
+    if let Some(dir) = req.parent() {
+        let d = dir.display().to_string();
+        p.run(
+            "install",
+            &["-d", "-m", "0700", "-o", CORE_USER, "-g", CORE_USER, &d],
+        )?;
+    }
+    p.write(
+        &Path::new("/etc/systemd/system").join(SERVICE_UNIT),
+        &unit_update_service(bin, cfgp),
+        0o644,
+    )?;
+    p.write(
+        &Path::new("/etc/systemd/system").join(PATH_UNIT),
+        &unit_update_path(&req.display().to_string()),
+        0o644,
+    )?;
+    p.run("systemctl", &["daemon-reload"])?;
+    p.run("systemctl", &["enable", "--now", PATH_UNIT])
+}
+
+/// `ambideploy update --refresh-units`: (re)write the dashboard update
+/// units of an existing installation.
+pub fn write_update_units(cfg: &Config) -> Result<(), String> {
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("run as root".into());
+    }
+    let p = Plan {
+        dry: false,
+        steps: 0,
+    };
+    let bin = cfg.base_dir.join("bin/ambideploy").display().to_string();
+    let cfgp = cfg
+        .base_dir
+        .join("config/ambideploy.toml")
+        .display()
+        .to_string();
+    install_update_units(&p, cfg, &bin, &cfgp)
+}
+
 pub fn unit_core(bin: &str, cfg: &str, base: &str) -> String {
     format!(
         "[Unit]\nDescription=AmbiDeploy control plane\nAfter=ambideploy-worker.service\nWants=ambideploy-worker.service\n\n[Service]\nType=simple\nUser={CORE_USER}\nGroup={CORE_USER}\nSupplementaryGroups={IPC_GROUP}\nExecStart={bin} serve core --config {cfg}\nRestart=always\nRestartSec=2\nUMask=0007\nMemoryMax=512M\n{}ReadWritePaths={base}/data {base}/backups {base}/certs /run/ambideploy\n\n[Install]\nWantedBy=multi-user.target\n",
@@ -711,6 +774,18 @@ pub fn unit_proxy(bin: &str, cfg: &str, base: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_units_run_only_the_request_handler() {
+        let p = unit_update_path("/opt/ambideploy/data/update/request");
+        assert!(p.contains("PathExists=/opt/ambideploy/data/update/request"));
+        assert!(p.contains("Unit=ambideploy-update.service"));
+        let s = unit_update_service("/opt/ambideploy/bin/ambideploy", "/c.toml");
+        assert!(s.contains(
+            "ExecStart=/opt/ambideploy/bin/ambideploy update --from-request --config /c.toml"
+        ));
+        assert!(s.contains("Type=oneshot"));
+    }
 
     #[test]
     fn small_servers_pass_the_resource_checks() {

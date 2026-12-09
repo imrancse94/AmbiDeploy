@@ -308,6 +308,10 @@ changes anything, it takes a control-plane backup. If the new version does
 not become healthy, it rolls back automatically. Application containers keep
 running throughout. See [docs/updating.md](docs/updating.md).
 
+Administrators also see a notice in the dashboard when a new release is
+out, and can install it under **Updates** with one click, or turn on
+automatic updates there.
+
 ### Backups
 
 Managed databases and the control plane are backed up from the dashboard

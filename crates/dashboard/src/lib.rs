@@ -11,6 +11,7 @@ pub mod notifications;
 pub mod pages;
 pub mod routing;
 pub mod servers;
+pub mod updates;
 pub mod users;
 
 use leptos::prelude::*;
@@ -25,6 +26,8 @@ pub struct PageCtx {
     pub csrf: String,
     pub nav: &'static str,
     pub flash: Option<Flash>,
+    /// A newer AmbiDeploy release to announce (administrators only).
+    pub update: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +52,7 @@ const NAV: &[(&str, &str, &str)] = &[
     ("servers", "/servers", "Servers"),
     ("notifications", "/notifications", "Notifications"),
     ("users", "/users", "Users"),
+    ("updates", "/updates", "Updates"),
     ("account", "/account", "Account"),
 ];
 
@@ -60,7 +64,7 @@ pub fn layout(ctx: &PageCtx, title: &str, body: impl IntoView + 'static) -> Stri
             matches!(ctx.role.as_str(), "owner" | "admin")
                 || !matches!(
                     *key,
-                    "users" | "servers" | "notifications" | "proxy" | "certificates" | "registries" | "audit"
+                    "users" | "servers" | "notifications" | "proxy" | "certificates" | "registries" | "audit" | "updates"
                 )
         })
         .map(|(key, href, label)| {
@@ -71,6 +75,18 @@ pub fn layout(ctx: &PageCtx, title: &str, body: impl IntoView + 'static) -> Stri
     let flash = ctx.flash.clone().map(|f| {
         view! { <div class=if f.ok { "flash ok" } else { "flash err" } role="status">{f.message}</div> }
     });
+    let update = ctx
+        .update
+        .clone()
+        .filter(|_| ctx.nav != "updates")
+        .map(|tag| {
+            view! {
+                <div class="flash update" role="status">
+                    {format!("AmbiDeploy {tag} is available. ")}
+                    <a href="/updates">"See the update"</a>
+                </div>
+            }
+        });
     let user = ctx.username.clone();
     let role = ctx.role.clone();
     let csrf = ctx.csrf.clone();
@@ -99,6 +115,7 @@ pub fn layout(ctx: &PageCtx, title: &str, body: impl IntoView + 'static) -> Stri
                 </aside>
                 <main class="content">
                     <h1>{heading}</h1>
+                    {update}
                     {flash}
                     {body}
                 </main>
@@ -200,12 +217,37 @@ mod tests {
                 ok: false,
                 message: "<script>alert(1)</script>".into(),
             }),
+            update: None,
         };
         let html = layout(&ctx, "T", view! { <p>"x"</p> });
         assert!(html.starts_with("<!DOCTYPE html>"));
         assert!(!html.contains("<script>alert"));
         assert!(!html.contains("<img src=x>"));
         assert!(html.contains("nav-item active"));
+    }
+
+    #[test]
+    fn update_banner_for_administrators_only() {
+        let mut ctx = PageCtx {
+            role: "owner".into(),
+            nav: "overview",
+            update: Some("v9.9.9".into()),
+            ..Default::default()
+        };
+        let html = layout(&ctx, "T", view! { <p>"x"</p> });
+        assert!(html.contains("AmbiDeploy v9.9.9 is available"));
+        assert!(html.contains(r#"href="/updates""#));
+        ctx.nav = "updates";
+        assert!(!layout(&ctx, "T", view! { <p>"x"</p> }).contains("is available"));
+        // Core only sets `update` for administrators.
+        ctx.role = "viewer".into();
+        ctx.update = None;
+        ctx.nav = "overview";
+        let html = layout(&ctx, "T", view! { <p>"x"</p> });
+        assert!(
+            !html.contains(r#"href="/updates""#),
+            "no nav item for viewers"
+        );
     }
 
     #[test]

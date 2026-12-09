@@ -32,7 +32,9 @@ pub mod ui_data;
 pub mod ui_notifications;
 pub mod ui_routing;
 pub mod ui_servers;
+pub mod ui_updates;
 pub mod ui_users;
+pub mod updates;
 pub mod users;
 pub mod webhook;
 pub mod worker_client;
@@ -96,6 +98,7 @@ pub fn router(state: AppState) -> Router {
         .merge(ui_notifications::router())
         .merge(ui_routing::router())
         .merge(ui_servers::router())
+        .merge(ui_updates::router())
         .merge(ui_users::router())
         .nest("/api/v1", api_v1::router())
         .layer(middleware::from_fn(origin_guard))
@@ -160,6 +163,7 @@ pub async fn serve(opts: CoreOptions) -> anyhow_lite::Result<()> {
     tokio::spawn(tls::run(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(notifications::run(state.clone()));
+    tokio::spawn(updates::run(state.clone()));
     if let Some(addr) = cfg.agents.listen {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         tracing::info!(%addr, "agent listener");

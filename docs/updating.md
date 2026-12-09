@@ -62,6 +62,55 @@ repository = "imrancse94/AmbiDeploy"   # GitHub owner/name used for releases
 public_keys = []                        # extra trusted Ed25519 keys (hex)
 ```
 
+## Updates from the dashboard
+
+Core checks GitHub for a newer release twice a day (one anonymous request to
+`api.github.com`). When one exists, administrators see a notice on every
+dashboard page, and **Updates** shows the installed and latest versions.
+
+- **Update now** installs the latest release. It runs exactly the update
+  above: signed manifest, checksum, pre-update backup, automatic rollback.
+  The dashboard is unavailable for about a minute; applications keep
+  running.
+- **Automatic updates** (off by default) install a new release soon after a
+  check finds it. A release that failed to install is not retried
+  automatically.
+- **Check now** asks GitHub immediately.
+- The page shows the result of the last update, including the reason when
+  it rolled back.
+
+The same is available in the API: `GET /api/v1/system/update`,
+`POST /api/v1/system/update` (install), `POST /api/v1/system/update/check`,
+`PUT /api/v1/system/update/auto` with `{"enabled": true}`. All need an
+administrator.
+
+How it works: core runs without root, so it cannot replace binaries. It
+writes the wanted version to `/opt/ambideploy/data/update/request`. The root
+unit `ambideploy-update.path` sees the file and starts
+`ambideploy-update.service`, which runs `ambideploy update --from-request`:
+it deletes the request, accepts only a release version from it, and runs the
+signed update. The result goes to `/opt/ambideploy/update/status.json`. Core
+can only ask for a newer signed release; it cannot choose what gets
+installed.
+
+Installations made before v0.2.2 do not have these units. After updating
+from the command line, run once:
+
+```bash
+sudo ambideploy update --refresh-units
+```
+
+To turn the checks off, add this to `ambideploy.toml` and restart (Docker
+Compose: `AMBIDEPLOY_UPDATE_CHECK=false`):
+
+```toml
+[update]
+check = false
+```
+
+Docker Compose installations show the notice but cannot update themselves:
+change `AMBIDEPLOY_IMAGE` as described [below](#docker-compose-installations).
+
 ## Rollback
 
 ```bash

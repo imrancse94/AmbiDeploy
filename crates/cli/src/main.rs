@@ -162,6 +162,14 @@ enum Cmd {
         /// Reinstall the same version
         #[arg(long)]
         force: bool,
+        /// Install the release the dashboard asked for (run by the
+        /// ambideploy-update service, not by hand)
+        #[arg(long, hide = true, conflicts_with_all = ["version", "from", "dry_run", "force"])]
+        from_request: bool,
+        /// Write the systemd units for dashboard updates and exit (run by
+        /// `update` with the new binary)
+        #[arg(long, hide = true)]
+        refresh_units: bool,
         #[arg(long, env = "AMBIDEPLOY_CONFIG")]
         config: Option<PathBuf>,
     },
@@ -882,12 +890,23 @@ fn main() -> ExitCode {
                 .map_err(|e| e.to_string())
         }
         Cmd::Update {
+            refresh_units: true,
+            config,
+            ..
+        } => Config::load(config.as_deref()).and_then(|c| install::write_update_units(&c)),
+        Cmd::Update {
+            from_request: true,
+            config,
+            ..
+        } => Config::load(config.as_deref()).and_then(|c| update::update_from_request(&c)),
+        Cmd::Update {
             version,
             from,
             dry_run,
             yes,
             force,
             config,
+            ..
         } => Config::load(config.as_deref()).and_then(|c| {
             update::update(
                 &c,

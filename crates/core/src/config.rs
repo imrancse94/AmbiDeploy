@@ -59,6 +59,16 @@ pub struct UpdateConfig {
     /// in addition to the key built into the binary.
     #[serde(default)]
     pub public_keys: Vec<String>,
+    /// Look up the latest release on GitHub twice a day and show it in the
+    /// dashboard. Sends one anonymous request to api.github.com per check.
+    /// Written only when off, so configuration files stay readable by
+    /// releases that predate the setting (rollback).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub check: bool,
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 pub const DEFAULT_UPDATE_REPOSITORY: &str = "imrancse94/AmbiDeploy";
@@ -72,6 +82,7 @@ impl Default for UpdateConfig {
         Self {
             repository: default_update_repository(),
             public_keys: Vec::new(),
+            check: true,
         }
     }
 }
@@ -528,6 +539,17 @@ impl Config {
                 }
             };
         }
+        if let Some(v) = get("AMBIDEPLOY_UPDATE_CHECK") {
+            self.update.check = match v.as_str() {
+                "1" | "true" | "yes" => true,
+                "0" | "false" | "no" => false,
+                _ => {
+                    return Err(format!(
+                        "AMBIDEPLOY_UPDATE_CHECK: expected true or false, got '{v}'"
+                    ));
+                }
+            };
+        }
         Ok(())
     }
 
@@ -578,6 +600,18 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_update_setting_stays_out_of_written_configs() {
+        // Older releases reject unknown keys; rollback must still read the file.
+        let mut c = Config::default();
+        assert!(!c.to_toml().contains("\ncheck = "));
+        c.update.check = false;
+        let t = c.to_toml();
+        assert!(t.contains("check = false"));
+        let back: Config = toml::from_str(&t).unwrap();
+        assert!(!back.update.check);
+    }
 
     #[test]
     fn roundtrip_and_defaults() {

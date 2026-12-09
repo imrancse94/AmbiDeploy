@@ -279,6 +279,15 @@ AmbiDeploy defends against:
   size limits. The tar entry must be a regular file named `ambideploy`.
   Downgrades are refused; `rollback` restores the pre-update database
   instead.
+- Updates from the dashboard: core (unprivileged) can only write a version
+  string to a request file in its own data directory. The root unit
+  `ambideploy-update.service` opens it without following symlinks, accepts
+  at most 64 bytes that parse as `major.minor.patch`, never echoes the
+  contents, deletes it, and runs the same signed update. A compromised core
+  can therefore trigger an update to a newer signed release, which restarts
+  the control plane, but cannot choose what is installed. Requests need an
+  administrator and are audited. The twice-daily GitHub check sends no
+  identifying data and can be turned off (`[update] check = false`).
 - On native installs, the database and backup directories are owned by the
   core user with mode 0700, so other local users cannot read them.
 

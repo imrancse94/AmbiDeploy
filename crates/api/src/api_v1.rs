@@ -1028,6 +1028,40 @@ async fn delete_server(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn update_overview(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+) -> ApiResult<Json<Value>> {
+    Ok(ok(crate::updates::overview(&st, &u).await?))
+}
+
+async fn update_apply(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let tag = crate::updates::apply(&st, &u).await?;
+    Ok((StatusCode::ACCEPTED, ok(json!({ "requested": tag }))))
+}
+
+async fn update_check(State(st): State<AppState>, ApiUser(u): ApiUser) -> ApiResult<Json<Value>> {
+    let latest = crate::updates::check_now(&st, &u).await?;
+    Ok(ok(json!({ "latest": latest })))
+}
+
+#[derive(Deserialize)]
+struct AutoUpdateInput {
+    enabled: bool,
+}
+
+async fn update_auto(
+    State(st): State<AppState>,
+    ApiUser(u): ApiUser,
+    Json(i): Json<AutoUpdateInput>,
+) -> ApiResult<StatusCode> {
+    crate::updates::set_auto(&st, &u, i.enabled).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn openapi(ApiUser(_): ApiUser) -> Json<Value> {
     Json(crate::openapi::document())
 }
@@ -1141,6 +1175,9 @@ pub fn router() -> Router<AppState> {
         .route("/proxy/status", get(proxy_status))
         .route("/proxy/reload", post(proxy_reload))
         .route("/system", get(system))
+        .route("/system/update", get(update_overview).post(update_apply))
+        .route("/system/update/check", post(update_check))
+        .route("/system/update/auto", axum::routing::put(update_auto))
         .route("/metrics", get(metrics))
         .route("/audit", get(audit))
 }

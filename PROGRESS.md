@@ -542,3 +542,19 @@ network lists are now accepted and collapse into the project network;
 addresses and `links` are still refused. Unit tests plus the worker's Docker
 Compose test (now with two networks and an alias, checked with
 `docker inspect`). Needs a release after v0.2.1.
+
+Updates from the dashboard (2026-12-09): core checks GitHub twice a day
+(`crates/api/src/updates.rs`), administrators see a notice on every page and
+an **Updates** page (install now, automatic updates, check now, last result),
+with API routes under `/api/v1/system/update`. Core writes a version to
+`data/update/request`; root units `ambideploy-update.{path,service}` run
+`ambideploy update --from-request` (`crates/core/src/selfupdate.rs`,
+`crates/cli/src/update.rs`), which writes `update/status.json`. Units are
+installed by `install`, refreshed by the new binary after each `update`
+(`--refresh-units`), removed by `uninstall`. Verified on a fresh arm64 VM:
+a build reporting 0.2.0 found the real v0.2.1 on GitHub, the request ran the
+signed update, status `succeeded`, all services active. The first run of
+that test rolled back correctly because the test build had written a new
+`[update] check` key that v0.2.1 rejects; the key is now written only when
+false. Automatic updates and the Compose notice were tested only through the
+API test, not on a VM.

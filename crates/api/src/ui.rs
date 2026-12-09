@@ -94,6 +94,7 @@ pub(crate) fn ctx(u: &AuthUser, nav: &'static str, headers: &HeaderMap) -> PageC
         csrf: u.csrf.clone(),
         nav,
         flash: take_flash(headers),
+        update: crate::updates::banner(u),
     }
 }
 
