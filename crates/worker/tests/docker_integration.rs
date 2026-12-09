@@ -490,6 +490,20 @@ async fn worker_clones_public_git_repository() {
         .await
         .unwrap();
     assert_eq!(sha, sha2);
+    // A private or missing repository without a credential: GitHub asks for
+    // a login, and the error says what to do.
+    let scratch3 = ambideploy_worker::build::Scratch::create(&env, "clone3").unwrap();
+    let missing = GitSource {
+        url: "https://github.com/octocat/this-repository-does-not-exist-ambi.git".into(),
+        branch: None,
+        commit: None,
+        auth: None,
+    };
+    let e = ambideploy_worker::build::checkout(&env, &scratch3, &missing, &tx)
+        .await
+        .unwrap_err();
+    assert!(e.contains("No Git credential is selected"), "{e}");
+    drop(scratch3);
     drop(tx);
     drain.await.unwrap();
     drop(scratch);

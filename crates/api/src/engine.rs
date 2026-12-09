@@ -562,6 +562,7 @@ async fn git_source(ctx: &mut Ctx<'_>, app: &Application) -> Result<GitSource, O
         .git_url
         .clone()
         .ok_or(Outcome::Failed("application has no repository URL".into()))?;
+    let mut cred_name = None;
     let auth = match &app.git_credential_id {
         None => None,
         Some(id) => {
@@ -579,6 +580,7 @@ async fn git_source(ctx: &mut Ctx<'_>, app: &Application) -> Result<GitSource, O
                     Outcome::Failed(format!("cannot decrypt Git credential {}", c.name))
                 })?;
             ctx.secrets.push(secret.clone());
+            cred_name = Some(c.name.clone());
             Some(if c.kind == "ssh" {
                 GitAuth::Ssh {
                     private_key: secret,
@@ -607,6 +609,11 @@ async fn git_source(ctx: &mut Ctx<'_>, app: &Application) -> Result<GitSource, O
             .map(|c| format!(" at {c}"))
             .unwrap_or_default(),
     ))
+    .await;
+    ctx.log(match &cred_name {
+        Some(n) => format!("Git credential: {n}"),
+        None => "Git credential: none (public repository)".to_string(),
+    })
     .await;
     ctx.stage(S::Cloning).await?;
     Ok(GitSource {

@@ -558,3 +558,9 @@ that test rolled back correctly because the test build had written a new
 `[update] check` key that v0.2.1 rejects; the key is now written only when
 false. Automatic updates and the Compose notice were tested only through the
 API test, not on a VM.
+
+Git clone errors (2026-12-09, reported from a real VPS: "could not read
+Username for 'https://github.com'"): the deployment log now says which Git
+credential is used (or none), and a failed clone ends with what to check
+(missing credential for a private repository, wrong URL or branch, token
+scope, deploy key). Tested against GitHub with a missing repository.

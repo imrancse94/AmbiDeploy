@@ -252,6 +252,24 @@ fn git_config(c: &mut Command, extra: &[(&str, String)]) {
     }
 }
 
+/// What to check after a failed clone, for the deployment log.
+fn clone_hint(src: &GitSource) -> &'static str {
+    match (&src.auth, src.url.starts_with("https://")) {
+        (None, true) => {
+            "No Git credential is selected: if the repository is private, add one under Registries -> Add Git credential and choose it in the application. Also check the repository URL and branch"
+        }
+        (None, false) => {
+            "No SSH key is selected: add a deploy key under Registries -> Add Git credential and choose it in the application"
+        }
+        (Some(GitAuth::Token { .. }), _) => {
+            "Check that the token is not expired and can read this repository (GitHub: Contents read-only), and that the URL and branch are right"
+        }
+        (Some(GitAuth::Ssh { .. }), _) => {
+            "Check that the deploy key is added to this repository and that the URL and branch are right"
+        }
+    }
+}
+
 /// Clone `src` into `scratch.src()` and return the checked-out commit.
 pub async fn checkout(
     env: &BuildEnv,
@@ -363,7 +381,7 @@ pub async fn checkout(
     .await;
     run_logged(tx, c, CLONE_TIMEOUT, &filter)
         .await
-        .map_err(|e| format!("git clone failed: {e}"))?;
+        .map_err(|e| format!("git clone failed: {e}. {}", clone_hint(src)))?;
 
     if let Some(commit) = &src.commit {
         let mut c = git_command(env, scratch);
