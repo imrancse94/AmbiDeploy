@@ -10,7 +10,7 @@ Rust, with its own reverse proxy built on [Cloudflare Pingora](https://github.co
 - Small footprint: about 32 MB RSS for all three services when idle (measured; see
   [PROGRESS.md](PROGRESS.md#benchmarks)).
 
-> **Status: early (v0.2.1).** These work and are tested:
+> **Status: early (v0.2.2).** These work and are tested:
 >
 > - deployments from Docker images, Git repositories (Dockerfile builds),
 >   pasted Dockerfiles and Docker Compose
@@ -42,10 +42,10 @@ The script ([install.sh](install.sh)) only downloads the latest release
 binary, checks it against the release checksums and runs
 `ambideploy install --install-docker`. Installer options go after
 `sh -s --` (`... | sudo sh -s -- --domain deploy.example.com`), and
-`AMBIDEPLOY_VERSION=v0.2.1` pins a release. To skip the script:
+`AMBIDEPLOY_VERSION=v0.2.2` pins a release. To skip the script:
 
 ```bash
-cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.2.1; curl -fsSLO $U/ambideploy-linux-$A.tar.gz -fsSLO $U/checksums.sha256 && sha256sum --ignore-missing -c checksums.sha256 && tar xzf ambideploy-linux-$A.tar.gz && sudo ./ambideploy install --install-docker
+cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.2.2; curl -fsSLO $U/ambideploy-linux-$A.tar.gz -fsSLO $U/checksums.sha256 && sha256sum --ignore-missing -c checksums.sha256 && tar xzf ambideploy-linux-$A.tar.gz && sudo ./ambideploy install --install-docker
 ```
 
 This downloads the binary, verifies its checksum and runs the Rust installer,

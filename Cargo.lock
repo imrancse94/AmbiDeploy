@@ -96,7 +96,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "ambideploy"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ambideploy-api",
  "ambideploy-core",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "ambideploy-acme"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "ambideploy-api"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ambideploy-acme",
  "ambideploy-core",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "ambideploy-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "ambideploy-dashboard"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "leptos",
  "qrcodegen",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "ambideploy-database"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ambideploy-core",
  "serde",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "ambideploy-proxy"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ambideploy-core",
  "ambideploy-security",
@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "ambideploy-security"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "ambideploy-worker"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ambideploy-core",
  "ambideploy-security",

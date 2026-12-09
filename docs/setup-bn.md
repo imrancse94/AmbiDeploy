@@ -55,13 +55,13 @@ curl -fsSL https://raw.githubusercontent.com/imrancse94/AmbiDeploy/main/install.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/imrancse94/AmbiDeploy/main/install.sh | sudo sh -s -- --domain deploy.example.com
-curl -fsSL https://raw.githubusercontent.com/imrancse94/AmbiDeploy/main/install.sh | sudo AMBIDEPLOY_VERSION=v0.2.1 sh
+curl -fsSL https://raw.githubusercontent.com/imrancse94/AmbiDeploy/main/install.sh | sudo AMBIDEPLOY_VERSION=v0.2.2 sh
 ```
 
 স্ক্রিপ্ট ছাড়া একই কাজ:
 
 ```bash
-cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.2.1; curl -fsSLO $U/ambideploy-linux-$A.tar.gz -fsSLO $U/checksums.sha256 && sha256sum --ignore-missing -c checksums.sha256 && tar xzf ambideploy-linux-$A.tar.gz && sudo ./ambideploy install --install-docker
+cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.2.2; curl -fsSLO $U/ambideploy-linux-$A.tar.gz -fsSLO $U/checksums.sha256 && sha256sum --ignore-missing -c checksums.sha256 && tar xzf ambideploy-linux-$A.tar.gz && sudo ./ambideploy install --install-docker
 ```
 
 একই কাজ ধাপে ধাপে:
@@ -69,7 +69,7 @@ cd "$(mktemp -d)" && A=$(dpkg --print-architecture) U=https://github.com/imrancs
 ```bash
 cd "$(mktemp -d)"
 A=$(dpkg --print-architecture)          # amd64 অথবা arm64
-U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.2.1
+U=https://github.com/imrancse94/AmbiDeploy/releases/download/v0.2.2
 curl -fsSLO "$U/ambideploy-linux-$A.tar.gz"
 curl -fsSLO "$U/checksums.sha256"
 sha256sum --ignore-missing -c checksums.sha256   # ফাইল ঠিক আছে কিনা যাচাই
@@ -198,7 +198,7 @@ ssh -L 8000:127.0.0.1:8000 root@সার্ভারের_IP
 
 ```bash
 mkdir ambideploy && cd ambideploy
-curl -fsSLO https://raw.githubusercontent.com/imrancse94/AmbiDeploy/v0.2.1/compose.yml
+curl -fsSLO https://raw.githubusercontent.com/imrancse94/AmbiDeploy/v0.2.2/compose.yml
 docker compose up -d
 docker compose exec core ambideploy setup-token
 ```
