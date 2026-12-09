@@ -1,6 +1,6 @@
 # AmbiDeploy architecture
 
-This document describes the system as implemented in v0.2.0. Planned features
+This document describes the system as implemented in v0.2.1. Planned features
 are listed in [PROGRESS.md](PROGRESS.md) and are not described here as if they existed.
 
 ## Processes and security boundaries

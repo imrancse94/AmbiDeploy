@@ -9,7 +9,7 @@ systemd). Docker Compose installations are covered
 
 ```bash
 sudo ambideploy update                    # latest release
-sudo ambideploy update --version v0.2.0   # a specific release
+sudo ambideploy update --version v0.2.1   # a specific release
 sudo ambideploy update --dry-run          # download and verify only
 ```
 
@@ -49,7 +49,7 @@ release files (`release-manifest.json`, `release-manifest.sig`,
 `ambideploy-linux-<arch>.tar.gz`):
 
 ```bash
-sudo ambideploy update --version v0.2.0 --from /root/ambideploy-v0.2.0/
+sudo ambideploy update --version v0.2.1 --from /root/ambideploy-v0.2.1/
 ```
 
 The signature and checksum checks are the same.
@@ -132,7 +132,7 @@ Choose the new version and recreate the services:
 
 ```bash
 docker compose exec core ambideploy backup -o /opt/ambideploy/backups/before-update.ambibak
-AMBIDEPLOY_IMAGE=ghcr.io/imrancse94/ambideploy:v0.2.0 docker compose up -d
+AMBIDEPLOY_IMAGE=ghcr.io/imrancse94/ambideploy:v0.2.1 docker compose up -d
 ```
 
 Keep `AMBIDEPLOY_IMAGE` in an `.env` file next to `compose.yml` so the

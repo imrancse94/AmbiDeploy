@@ -10,7 +10,7 @@
 #   curl -fsSL .../install.sh | sudo sh -s -- --domain deploy.example.com
 #
 # On small servers add `--lite` (Docker Engine only, prebuilt images only).
-# AMBIDEPLOY_VERSION=v0.2.0 pins a release (default: the latest release).
+# AMBIDEPLOY_VERSION=v0.2.1 pins a release (default: the latest release).
 # `--install-docker` is always passed: Docker, Compose, Buildx and Git are
 # installed from official repositories only if missing.
 
